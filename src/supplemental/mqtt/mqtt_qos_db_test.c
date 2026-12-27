@@ -934,7 +934,103 @@ test_remove_retain_msg(void)
 	nni_mqtt_qos_db_close(db);
 }
 
+// This regression operates on a separate local database. No test order/old
+// database dependencies. Verify shared m_id, not just equal payloads.
+static int
+shared_scalar(sqlite3 *db, const char *sql)
+{
+    sqlite3_stmt *stmt = NULL;
+    NUTS_ASSERT(sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK);
+    NUTS_ASSERT(sqlite3_step(stmt) == SQLITE_ROW);
+    int value = sqlite3_column_int(stmt, 0);
+    sqlite3_finalize(stmt);
+    return value;
+}
+
+static nni_msg *
+shared_msg(const char *text)
+{
+    nni_msg *m;
+    NUTS_ASSERT(nni_msg_alloc(&m, 0) == 0);
+    NUTS_ASSERT(nni_msg_header_append(m, "fixture", 7) == 0);
+    NUTS_ASSERT(nni_msg_append(m, text, strlen(text)) == 0);
+    nni_msg_set_timestamp(m, 1648004331);
+    return m;
+}
+
+static void
+shared_assert_counts(sqlite3 *db, int refs, int bodies)
+{
+    TEST_CHECK(shared_scalar(db, "SELECT COUNT(*) FROM t_main WHERE m_id > 0") == refs);
+    TEST_CHECK(shared_scalar(db, "SELECT COUNT(*) FROM t_msg") == bodies);
+    TEST_CHECK(shared_scalar(db, "SELECT COUNT(*) FROM t_main t LEFT JOIN t_msg m "
+        "ON m.id=t.m_id WHERE t.m_id>0 AND m.id IS NULL") == 0);
+}
+
+static void
+test_shared_qos_ack(void)
+{
+    sqlite3 *db = NULL;
+    // SQLite's filename is constructed from current directory. Use unique
+    // local test file, delete before and after for repeatable CTest runs.
+    const char *path = "shared_qos_refs_test.db";
+    remove(path);
+    nni_mqtt_qos_db_init(&db, NULL, path, true);
+    nni_mqtt_qos_db_set_pipe(db, 3001, "online");
+    nni_mqtt_qos_db_set_pipe(db, 3002, "offline");
+    nni_msg *m = shared_msg("same-event");
+    nni_mqtt_qos_db_set(db, 3001, 9, MQTT_DB_PACKED_MSG_QOS(m, 2));
+    nni_mqtt_qos_db_set(db, 3002, 9, MQTT_DB_PACKED_MSG_QOS(m, 2));
+    shared_assert_counts(db, 2, 1);
+    TEST_CHECK(sqlite3_exec(db, "DELETE FROM t_msg", NULL, NULL, NULL) == SQLITE_CONSTRAINT);
+    shared_assert_counts(db, 2, 1);
+
+    // Old call order used by every transport: compatibility body cleanup
+    // before removing the ACKed pipe/packet mapping must never delete
+    // the other pipe's body.
+    nni_mqtt_qos_db_remove_msg(db, m);
+    nni_mqtt_qos_db_remove(db, 3001, 9);
+    shared_assert_counts(db, 1, 1);
+    nni_mqtt_qos_db_remove(db, 3001, 9); // duplicate ACK
+    shared_assert_counts(db, 1, 1);
+    nni_mqtt_qos_db_remove_unused_msg(db);
+    shared_assert_counts(db, 1, 1);
+
+    // Simulate close/reopen + reconnect of offline subscriber.
+    nni_mqtt_qos_db_close(db);
+    nni_mqtt_qos_db_init(&db, NULL, path, true);
+    nni_mqtt_qos_db_update_all_pipe(db, 0);
+    nni_mqtt_qos_db_set_pipe(db, 3221225477U, "offline");
+    nni_msg *got = nni_mqtt_qos_db_get(db, 3221225477U, 9);
+    NUTS_ASSERT(got != NULL);
+    TEST_CHECK(MQTT_DB_GET_QOS_BITS(got) == 2);
+    got = MQTT_DB_GET_MSG_POINTER(got);
+    TEST_CHECK(nni_msg_len(got) == strlen("same-event"));
+    TEST_CHECK(memcmp(nni_msg_body(got), "same-event", strlen("same-event")) == 0);
+    nni_msg_free(got);
+    nni_mqtt_qos_db_remove(db, 3221225477U, 9);
+    shared_assert_counts(db, 0, 0);
+
+    // Replacement of one packet id must keep the old body of the other
+    // session, and expiry (remove_by_pipe) retires only that session.
+    nni_mqtt_qos_db_set_pipe(db, 3003, "online");
+    nni_mqtt_qos_db_set(db, 3003, 9, MQTT_DB_PACKED_MSG_QOS(m, 2));
+    nni_mqtt_qos_db_set(db, 3221225477U, 9, MQTT_DB_PACKED_MSG_QOS(m, 2));
+    nni_msg *m2 = shared_msg("new-event");
+    nni_mqtt_qos_db_set(db, 3003, 9, MQTT_DB_PACKED_MSG_QOS(m2, 2));
+    shared_assert_counts(db, 2, 2);
+    nni_mqtt_qos_db_remove_by_pipe(db, 3221225477U);
+    shared_assert_counts(db, 1, 1);
+    nni_mqtt_qos_db_remove_pipe(db, 3003);
+    shared_assert_counts(db, 0, 0);
+    nni_msg_free(m);
+    nni_msg_free(m2);
+    nni_mqtt_qos_db_close(db);
+    remove(path);
+}
+
 TEST_LIST = {
+    { "db_shared_qos_ack", test_shared_qos_ack },
 	{ "db_init", test_db_init },
 	{ "db_pipe_set", test_pipe_set },
 	{ "db_set", test_qos_db_set },

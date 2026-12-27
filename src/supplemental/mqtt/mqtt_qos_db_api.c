@@ -112,8 +112,10 @@ nni_qos_db_remove_msg(bool is_sqlite, void *db, nng_msg *msg)
 {
 	if (is_sqlite) {
 #ifdef NNG_SUPP_SQLITE
-		nni_mqtt_qos_db_remove_msg((sqlite3 *) (db), msg);
-		nni_msg_free(msg);
+        // SQLite owns the shared serialized body. This API releases only
+        // the decoded in-memory copy; deleting/replacing the exact mapping
+        // performs reference-aware GC via a trigger in the same transaction.
+        nni_msg_free(MQTT_DB_GET_MSG_POINTER(msg));
 #endif
 	} else if (db != NULL) {
 		NNI_ARG_UNUSED(db);

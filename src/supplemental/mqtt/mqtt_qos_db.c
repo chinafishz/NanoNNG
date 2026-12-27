@@ -37,16 +37,7 @@ static void    remove_oldest_msg(
        sqlite3 *db, const char *table_name, const char *col_name, uint64_t limit) NNG_DEPRECATED;
 static void    remove_oldest_client_msg(sqlite3 *db, const char *table_name,
        uint64_t limit, int info_id);
-static int64_t get_id_by_msg(sqlite3 *db, nni_msg *msg);
-static int64_t insert_msg(sqlite3 *db, nni_msg *msg);
-static int64_t get_id_by_pipe(sqlite3 *db, uint32_t pipe_id);
 static int64_t get_id_by_client_id(sqlite3 *db, const char *client_id);
-static int     get_id_by_p_id(sqlite3 *db, int64_t p_id, uint16_t packet_id,
-        uint8_t *out_qos, int64_t *out_m_id);
-static int     insert_main(
-        sqlite3 *db, int64_t p_id, uint16_t packet_id, uint8_t qos, int64_t m_id);
-static int update_main(
-    sqlite3 *db, int64_t p_id, uint16_t packet_id, uint8_t qos, int64_t m_id);
 static void set_main(sqlite3 *db, uint32_t pipe_id, uint16_t packet_id,
     uint8_t qos, nni_msg *msg);
 
@@ -125,7 +116,26 @@ create_main_table(sqlite3 *db)
 	             " qos  TINYINT NOT NULL , "
 	             " m_id INTEGER NOT NULL , "
 	             " ts DATETIME DEFAULT CURRENT_TIMESTAMP "
-	             " )";
+	             " );"
+                     "CREATE INDEX IF NOT EXISTS idx_qos_main_mid ON " table_main " (m_id);"
+                     "CREATE INDEX IF NOT EXISTS idx_qos_main_packet ON " table_main " (p_id, packet_id);"
+                     // The message blob belongs to all referencing sessions. Retire
+                     // it only when the last mapping is deleted or replaced.
+                     "CREATE TRIGGER IF NOT EXISTS qos_main_retire_delete AFTER DELETE ON " table_main
+                     " WHEN OLD.m_id > 0 BEGIN DELETE FROM " table_msg
+                     " WHERE id = OLD.m_id AND NOT EXISTS (SELECT 1 FROM " table_main
+                     " WHERE m_id = OLD.m_id); END;"
+                     "CREATE TRIGGER IF NOT EXISTS qos_main_retire_update AFTER UPDATE OF m_id ON " table_main
+                     " WHEN OLD.m_id > 0 AND OLD.m_id <> NEW.m_id BEGIN DELETE FROM " table_msg
+                     " WHERE id = OLD.m_id AND NOT EXISTS (SELECT 1 FROM " table_main
+                     " WHERE m_id = OLD.m_id); END;"
+                     // Retain the invariant even if a session is deleted
+                     // without going through the normal expiry cleanup.
+                     "CREATE TRIGGER IF NOT EXISTS qos_pipe_retire_delete AFTER DELETE ON " table_pipe_client
+                     " BEGIN DELETE FROM " table_main " WHERE p_id = OLD.id; END;"
+                     "CREATE TRIGGER IF NOT EXISTS qos_msg_keep_referenced BEFORE DELETE ON " table_msg
+                     " WHEN EXISTS (SELECT 1 FROM " table_main " WHERE m_id = OLD.id)"
+                     " BEGIN SELECT RAISE(ABORT, 'QoS body still referenced'); END;";
 
 	return sqlite3_exec(db, sql, 0, 0, 0);
 }
@@ -178,7 +188,7 @@ nni_mqtt_qos_db_init(sqlite3 **db, const char *user_path, const char *db_name, b
 	int rv = 0;
 
 	if (NULL != get_db_path(db_path, user_path, db_name) &&
-	    ((rv = sqlite3_open(db_path, db)) != 0)) {
+	    ((rv = sqlite3_open_v2(db_path, db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, NULL)) != 0)) {
 		nni_panic("Can't open database %s: %s\n", db_path,
 		    sqlite3_errmsg(*db));
 		return;
@@ -192,6 +202,7 @@ nni_mqtt_qos_db_init(sqlite3 **db, const char *user_path, const char *db_name, b
 			return;
 		}
 		if (create_main_table(*db) != 0) {
+			nni_panic("Cannot initialize broker QoS reference cleanup: %s", sqlite3_errmsg(*db));
 			return;
 		}
 		if (create_retain_msg_table(*db) != 0) {
@@ -217,77 +228,13 @@ nni_mqtt_qos_db_close(sqlite3 *db)
 }
 
 static int64_t
-get_id_by_msg(sqlite3 *db, nni_msg *msg)
-{
-	int64_t       id = 0;
-	sqlite3_stmt *stmt;
-	size_t        len   = 0;
-	uint8_t *     blob  = nni_msg_serialize(msg, &len);
-	char          sql[] = "SELECT id FROM " table_msg " where data = ?";
-
-	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
-	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
-	sqlite3_reset(stmt);
-
-	sqlite3_bind_blob64(stmt, 1, blob, len, SQLITE_TRANSIENT);
-	if (SQLITE_ROW == sqlite3_step(stmt)) {
-		id = sqlite3_column_int64(stmt, 0);
-	}
-
-	sqlite3_finalize(stmt);
-	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
-	nng_free(blob, len);
-	return id;
-}
-
-static int64_t
-insert_msg(sqlite3 *db, nni_msg *msg)
-{
-	int64_t       id = 0;
-	sqlite3_stmt *stmt;
-	char *        sql = "INSERT INTO  " table_msg " (data) VALUES (?)";
-	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
-	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
-	sqlite3_reset(stmt);
-	size_t   len  = 0;
-	uint8_t *blob = nni_msg_serialize(msg, &len);
-	sqlite3_bind_blob64(stmt, 1, blob, len, SQLITE_TRANSIENT);
-	sqlite3_step(stmt);
-	sqlite3_finalize(stmt);
-	nng_free(blob, len);
-	id = sqlite3_last_insert_rowid(db);
-	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
-	return id;
-}
-
-static int64_t
-get_id_by_pipe(sqlite3 *db, uint32_t pipe_id)
-{
-	int64_t       id = 0;
-	sqlite3_stmt *stmt;
-	char sql[] = "SELECT id FROM " table_pipe_client " WHERE pipe_id = ?";
-
-	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
-	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
-	sqlite3_reset(stmt);
-
-	sqlite3_bind_int64(stmt, 1, pipe_id);
-	if (SQLITE_ROW == sqlite3_step(stmt)) {
-		id = sqlite3_column_int64(stmt, 0);
-	}
-
-	sqlite3_finalize(stmt);
-	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
-	return id;
-}
-
-static int64_t
 get_id_by_client_id(sqlite3 *db, const char *client_id)
 {
 	int64_t       id = 0;
 	sqlite3_stmt *stmt;
 	char          sql[] =
 	    "SELECT id FROM " table_pipe_client " WHERE client_id = ?";
+	sqlite3_mutex_enter(sqlite3_db_mutex(db));
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);
@@ -300,70 +247,8 @@ get_id_by_client_id(sqlite3 *db, const char *client_id)
 
 	sqlite3_finalize(stmt);
 	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	sqlite3_mutex_leave(sqlite3_db_mutex(db));
 	return id;
-}
-
-static int
-get_id_by_p_id(sqlite3 *db, int64_t p_id, uint16_t packet_id, uint8_t *out_qos,
-    int64_t *out_m_id)
-{
-	int64_t       id = 0;
-	sqlite3_stmt *stmt;
-	char          sql[] = "SELECT id, qos, m_id FROM " table_main
-	             " WHERE p_id = ? AND packet_id = ?";
-	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
-	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
-	sqlite3_reset(stmt);
-
-	sqlite3_bind_int64(stmt, 1, p_id);
-	sqlite3_bind_int64(stmt, 2, packet_id);
-	if (SQLITE_ROW == sqlite3_step(stmt)) {
-		id        = sqlite3_column_int64(stmt, 0);
-		*out_qos  = sqlite3_column_int(stmt, 1);
-		*out_m_id = sqlite3_column_int64(stmt, 2);
-	}
-
-	sqlite3_finalize(stmt);
-	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
-	return id;
-}
-
-static int
-insert_main(
-    sqlite3 *db, int64_t p_id, uint16_t packet_id, uint8_t qos, int64_t m_id)
-{
-	sqlite3_stmt *stmt;
-	char *        sql = "INSERT INTO " table_main ""
-	            " (p_id, packet_id, qos, m_id) VALUES (?, ?, ?, ?)";
-	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
-	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
-	sqlite3_reset(stmt);
-	sqlite3_bind_int64(stmt, 1, p_id);
-	sqlite3_bind_int64(stmt, 2, packet_id);
-	sqlite3_bind_int(stmt, 3, qos);
-	sqlite3_bind_int64(stmt, 4, m_id);
-	sqlite3_step(stmt);
-	sqlite3_finalize(stmt);
-	return sqlite3_exec(db, "COMMIT;", 0, 0, 0);
-}
-
-static int
-update_main(
-    sqlite3 *db, int64_t p_id, uint16_t packet_id, uint8_t qos, int64_t m_id)
-{
-	sqlite3_stmt *stmt;
-	char *        sql = "UPDATE " table_main ""
-	            " SET qos = ?, m_id = ? WHERE p_id = ? AND packet_id = ?";
-	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
-	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
-	sqlite3_reset(stmt);
-	sqlite3_bind_int(stmt, 1, qos);
-	sqlite3_bind_int64(stmt, 2, m_id);
-	sqlite3_bind_int64(stmt, 3, p_id);
-	sqlite3_bind_int64(stmt, 4, packet_id);
-	sqlite3_step(stmt);
-	sqlite3_finalize(stmt);
-	return sqlite3_exec(db, "COMMIT;", 0, 0, 0);
 }
 
 static void
@@ -378,6 +263,7 @@ remove_oldest_msg(
 	    " %s DESC LIMIT ?)",
 	    table_name, col_name, col_name, table_name, col_name);
 
+	sqlite3_mutex_enter(sqlite3_db_mutex(db));
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);
@@ -386,6 +272,7 @@ remove_oldest_msg(
 	sqlite3_finalize(stmt);
 
 	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	sqlite3_mutex_leave(sqlite3_db_mutex(db));
 }
 
 void
@@ -401,6 +288,7 @@ nni_mqtt_qos_db_insert_pipe(
 	sqlite3_stmt *stmt;
 	char *        sql = "INSERT INTO " table_pipe_client ""
 	            " (pipe_id, client_id) VALUES (?, ?)";
+	sqlite3_mutex_enter(sqlite3_db_mutex(db));
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);
@@ -410,6 +298,7 @@ nni_mqtt_qos_db_insert_pipe(
 	sqlite3_step(stmt);
 	sqlite3_finalize(stmt);
 	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	sqlite3_mutex_leave(sqlite3_db_mutex(db));
 }
 
 void
@@ -418,6 +307,7 @@ nni_mqtt_qos_db_remove_pipe(sqlite3 *db, uint32_t pipe_id)
 	sqlite3_stmt *stmt;
 	char *        sql = "DELETE FROM " table_pipe_client ""
 	            " where pipe_id = ?";
+	sqlite3_mutex_enter(sqlite3_db_mutex(db));
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);
@@ -425,6 +315,7 @@ nni_mqtt_qos_db_remove_pipe(sqlite3 *db, uint32_t pipe_id)
 	sqlite3_step(stmt);
 	sqlite3_finalize(stmt);
 	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	sqlite3_mutex_leave(sqlite3_db_mutex(db));
 }
 
 void
@@ -434,6 +325,7 @@ nni_mqtt_qos_db_update_pipe_by_clientid(
 	sqlite3_stmt *stmt;
 	char *        sql = "UPDATE " table_pipe_client " SET pipe_id = ?"
 	            " where client_id = ?";
+	sqlite3_mutex_enter(sqlite3_db_mutex(db));
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);
@@ -443,11 +335,13 @@ nni_mqtt_qos_db_update_pipe_by_clientid(
 	sqlite3_step(stmt);
 	sqlite3_finalize(stmt);
 	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	sqlite3_mutex_leave(sqlite3_db_mutex(db));
 }
 
 void
 nni_mqtt_qos_db_set_pipe(sqlite3 *db, uint32_t pipe_id, const char *client_id)
 {
+    sqlite3_mutex_enter(sqlite3_db_mutex(db));
 	int64_t id = get_id_by_client_id(db, client_id);
 	if (id == 0) {
 		nni_mqtt_qos_db_insert_pipe(db, pipe_id, client_id);
@@ -456,6 +350,7 @@ nni_mqtt_qos_db_set_pipe(sqlite3 *db, uint32_t pipe_id, const char *client_id)
 		nni_mqtt_qos_db_update_pipe_by_clientid(
 		    db, pipe_id, client_id);
 	}
+    sqlite3_mutex_leave(sqlite3_db_mutex(db));
 }
 
 void
@@ -464,6 +359,7 @@ nni_mqtt_qos_db_update_all_pipe(sqlite3 *db, uint32_t pipe_id)
 	sqlite3_stmt *stmt;
 	char *        sql = "UPDATE " table_pipe_client " SET pipe_id = ?"
 	            " where id > 0";
+	sqlite3_mutex_enter(sqlite3_db_mutex(db));
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);
@@ -471,13 +367,15 @@ nni_mqtt_qos_db_update_all_pipe(sqlite3 *db, uint32_t pipe_id)
 	sqlite3_step(stmt);
 	sqlite3_finalize(stmt);
 	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	sqlite3_mutex_leave(sqlite3_db_mutex(db));
 }
 
 void
 nni_mqtt_qos_db_remove_msg(sqlite3 *db, nni_msg *msg)
 {
 	sqlite3_stmt *stmt;
-	char *        sql = "DELETE FROM " table_msg " WHERE data = ?";
+	char *        sql = "DELETE FROM " table_msg " WHERE data = ? AND NOT EXISTS (SELECT 1 FROM " table_main " WHERE m_id = " table_msg ".id)";
+	sqlite3_mutex_enter(sqlite3_db_mutex(db));
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);
@@ -488,6 +386,7 @@ nni_mqtt_qos_db_remove_msg(sqlite3 *db, nni_msg *msg)
 	sqlite3_finalize(stmt);
 	nng_free(blob, len);
 	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	sqlite3_mutex_leave(sqlite3_db_mutex(db));
 }
 
 void
@@ -495,32 +394,17 @@ nni_mqtt_qos_db_remove_all_msg(sqlite3 *db)
 {
 	char *sql = "UPDATE " table_main " SET m_id = 0 WHERE m_id > 0;"
 	            "DELETE FROM " table_msg " WHERE id > 0;";
+	sqlite3_mutex_enter(sqlite3_db_mutex(db));
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 	sqlite3_exec(db, sql, 0, 0, NULL);
 	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	sqlite3_mutex_leave(sqlite3_db_mutex(db));
 }
 
 void
 nni_mqtt_qos_db_check_remove_msg(sqlite3 *db, nni_msg *msg)
 {
-	sqlite3_stmt *stmt;
-	// remove the msg if it was not referenced by table `t_main`
-	char sql[] = "DELETE FROM " table_msg " AS msg WHERE "
-	             "( SELECT COUNT(main.id) FROM " table_main " AS main  "
-	             "WHERE  m_id = "
-	             "( SELECT msg.id FROM t_msg "
-	             "AS msg WHERE data = ? )) = 0 AND msg.data = ?";
-	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
-	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
-	sqlite3_reset(stmt);
-	size_t   len  = 0;
-	uint8_t *blob = nni_msg_serialize(msg, &len);
-	sqlite3_bind_blob64(stmt, 1, blob, len, SQLITE_TRANSIENT);
-	sqlite3_bind_blob64(stmt, 2, blob, len, SQLITE_TRANSIENT);
-	sqlite3_step(stmt);
-	sqlite3_finalize(stmt);
-	nng_free(blob, len);
-	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+    nni_mqtt_qos_db_remove_msg(db, msg);
 }
 
 void
@@ -532,12 +416,14 @@ nni_mqtt_qos_db_remove_unused_msg(sqlite3 *db)
 		       " WHERE NOT EXISTS (SELECT 1 FROM " table_main
 		       " WHERE m_id = " table_msg ".id AND m_id > 0)" };
 
+	sqlite3_mutex_enter(sqlite3_db_mutex(db));
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);
 	sqlite3_step(stmt);
 	sqlite3_finalize(stmt);
 	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	sqlite3_mutex_leave(sqlite3_db_mutex(db));
 }
 
 void
@@ -555,6 +441,7 @@ nni_mqtt_qos_db_remove_oldest_and_unused(sqlite3 *db, uint64_t limit)
 	    " WHERE m_id = " table_msg ".id AND m_id > 0);",
 	    (unsigned long long) limit);
 
+	sqlite3_mutex_enter(sqlite3_db_mutex(db));
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 
 	rc = sqlite3_exec(db, sql, 0, 0, 0);
@@ -563,10 +450,12 @@ nni_mqtt_qos_db_remove_oldest_and_unused(sqlite3 *db, uint64_t limit)
 		log_error("Failed execute sql to remove oldest and unused: %s",
 		    sqlite3_errmsg(db));
 		sqlite3_exec(db, "ROLLBACK;", 0, 0, 0);
+		sqlite3_mutex_leave(sqlite3_db_mutex(db));
 		return;
 	}
 
 	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	sqlite3_mutex_leave(sqlite3_db_mutex(db));
 }
 
 void
@@ -578,30 +467,92 @@ nni_mqtt_qos_db_set(
 	set_main(db, pipe_id, packet_id, qos, m);
 }
 
+// Serialize a complete mapping write with the connection mutex. The same
+// connection is shared by the broker pipes; SQLite's per-call mutex alone
+// does not protect a multi-statement transaction.
 static void
 set_main(sqlite3 *db, uint32_t pipe_id, uint16_t packet_id, uint8_t qos,
     nni_msg *msg)
 {
-	int64_t p_id = get_id_by_pipe(db, pipe_id);
-	if (p_id == 0) {
-		// can not find client
-		return;
-	}
-	int64_t msg_id = get_id_by_msg(db, msg);
-	if (msg_id == 0) {
-		msg_id = insert_msg(db, msg);
-	}
-	uint8_t main_qos  = 0;
-	int64_t main_m_id = 0;
-	int64_t main_id =
-	    get_id_by_p_id(db, p_id, packet_id, &main_qos, &main_m_id);
-	if (main_id == 0) {
-		insert_main(db, p_id, packet_id, qos, msg_id);
-	} else {
-		if (main_qos != qos || main_m_id != msg_id) {
-			update_main(db, p_id, packet_id, qos, msg_id);
-		}
-	}
+    size_t len = 0;
+    uint8_t *blob = nni_msg_serialize(msg, &len);
+    sqlite3_stmt *stmt = NULL;
+    int64_t p_id = 0, msg_id = 0;
+    int rc = SQLITE_ERROR;
+    bool in_tx = false;
+    if (blob == NULL) {
+        log_error("Cannot serialize QoS message for durable queue");
+        return;
+    }
+
+    sqlite3_mutex_enter(sqlite3_db_mutex(db));
+    if ((rc = sqlite3_exec(db, "BEGIN IMMEDIATE;", NULL, NULL, NULL)) != SQLITE_OK)
+        goto done;
+    in_tx = true;
+
+#define QOS_SQL(call) do { if ((rc = (call)) != SQLITE_OK) goto done; } while (0)
+#define QOS_FINALIZE() do { rc = sqlite3_finalize(stmt); stmt = NULL; if (rc != SQLITE_OK) goto done; } while (0)
+#define QOS_WRITE() do { if ((rc = sqlite3_step(stmt)) != SQLITE_DONE) goto done; QOS_FINALIZE(); } while (0)
+    QOS_SQL(sqlite3_prepare_v2(db, "SELECT id FROM " table_pipe_client
+        " WHERE pipe_id = ? LIMIT 1", -1, &stmt, NULL));
+    QOS_SQL(sqlite3_bind_int64(stmt, 1, pipe_id));
+    rc = sqlite3_step(stmt);
+    if (rc != SQLITE_ROW) goto done;
+    p_id = sqlite3_column_int64(stmt, 0);
+    QOS_FINALIZE();
+
+    QOS_SQL(sqlite3_prepare_v2(db, "SELECT id FROM " table_msg
+        " WHERE data = ? LIMIT 1", -1, &stmt, NULL));
+    QOS_SQL(sqlite3_bind_blob64(stmt, 1, blob, len, SQLITE_STATIC));
+    rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) msg_id = sqlite3_column_int64(stmt, 0);
+    else if (rc != SQLITE_DONE) goto done;
+    QOS_FINALIZE();
+    if (msg_id == 0) {
+        QOS_SQL(sqlite3_prepare_v2(db, "INSERT INTO " table_msg
+            " (data) VALUES (?)", -1, &stmt, NULL));
+        QOS_SQL(sqlite3_bind_blob64(stmt, 1, blob, len, SQLITE_STATIC));
+        QOS_WRITE();
+        msg_id = sqlite3_last_insert_rowid(db);
+    }
+
+    // UPDATE fires the reference-safe GC trigger only for a replaced body.
+    // If no mapping exists, insert one while still holding the transaction.
+    QOS_SQL(sqlite3_prepare_v2(db, "UPDATE " table_main
+        " SET qos = ?, m_id = ? WHERE p_id = ? AND packet_id = ?",
+        -1, &stmt, NULL));
+    QOS_SQL(sqlite3_bind_int(stmt, 1, qos));
+    QOS_SQL(sqlite3_bind_int64(stmt, 2, msg_id));
+    QOS_SQL(sqlite3_bind_int64(stmt, 3, p_id));
+    QOS_SQL(sqlite3_bind_int(stmt, 4, packet_id));
+    QOS_WRITE();
+    if (sqlite3_changes(db) == 0) {
+        QOS_SQL(sqlite3_prepare_v2(db, "INSERT INTO " table_main
+            " (p_id, packet_id, qos, m_id) VALUES (?, ?, ?, ?)",
+            -1, &stmt, NULL));
+        QOS_SQL(sqlite3_bind_int64(stmt, 1, p_id));
+        QOS_SQL(sqlite3_bind_int(stmt, 2, packet_id));
+        QOS_SQL(sqlite3_bind_int(stmt, 3, qos));
+        QOS_SQL(sqlite3_bind_int64(stmt, 4, msg_id));
+        QOS_WRITE();
+    }
+    if ((rc = sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL)) == SQLITE_OK)
+        in_tx = false;
+
+done:
+    sqlite3_finalize(stmt);
+    if (in_tx) {
+        log_error("Cannot persist QoS mapping for pipe %u packet %u (SQLite %d): %s",
+            pipe_id, packet_id, rc, sqlite3_errmsg(db));
+        sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+    } else if (rc != SQLITE_OK) {
+        log_error("Cannot begin QoS mapping transaction (SQLite %d)", rc);
+    }
+    sqlite3_mutex_leave(sqlite3_db_mutex(db));
+    nng_free(blob, len);
+#undef QOS_SQL
+#undef QOS_FINALIZE
+#undef QOS_WRITE
 }
 
 nni_msg *
@@ -618,6 +569,7 @@ nni_mqtt_qos_db_get(sqlite3 *db, uint32_t pipe_id, uint16_t packet_id)
 	    " AS msg ON  main.m_id = msg.id "
 	    "WHERE pipe.pipe_id = ? AND main.packet_id = ?";
 
+	sqlite3_mutex_enter(sqlite3_db_mutex(db));
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);
@@ -637,6 +589,7 @@ nni_mqtt_qos_db_get(sqlite3 *db, uint32_t pipe_id, uint16_t packet_id)
 	}
 	sqlite3_finalize(stmt);
 	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	sqlite3_mutex_leave(sqlite3_db_mutex(db));
 
 	return msg;
 }
@@ -656,6 +609,7 @@ nni_mqtt_qos_db_get_one(sqlite3 *db, uint32_t pipe_id, uint16_t *packet_id)
 	    " main.m_id = msg.id WHERE pipe.pipe_id = ? AND main.m_id > 0 "
 	    "ORDER BY main.id LIMIT 1";
 
+	sqlite3_mutex_enter(sqlite3_db_mutex(db));
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);
@@ -676,45 +630,47 @@ nni_mqtt_qos_db_get_one(sqlite3 *db, uint32_t pipe_id, uint16_t *packet_id)
 	}
 	sqlite3_finalize(stmt);
 	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	sqlite3_mutex_leave(sqlite3_db_mutex(db));
 
 	return msg;
+}
+
+// SQLite executes the mapping DELETE and GC triggers as one atomic
+// statement. An error leaves the mapping intact (replay may duplicate
+// but it cannot silently destroy a different session's message).
+static void
+remove_mapping(sqlite3 *db, const char *sql, uint32_t pipe_id,
+    uint16_t packet_id, bool single_packet)
+{
+    sqlite3_stmt *stmt = NULL;
+    int rc;
+    sqlite3_mutex_enter(sqlite3_db_mutex(db));
+    if ((rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL)) == SQLITE_OK &&
+        (rc = sqlite3_bind_int64(stmt, 1, pipe_id)) == SQLITE_OK &&
+        (!single_packet || (rc = sqlite3_bind_int(stmt, 2, packet_id)) == SQLITE_OK)) {
+        rc = sqlite3_step(stmt);
+    }
+    if (rc != SQLITE_DONE)
+        log_error("QoS mapping cleanup failed for pipe %u packet %u: %s",
+            pipe_id, packet_id, sqlite3_errmsg(db));
+    sqlite3_finalize(stmt);
+    sqlite3_mutex_leave(sqlite3_db_mutex(db));
 }
 
 void
 nni_mqtt_qos_db_remove(sqlite3 *db, uint32_t pipe_id, uint16_t packet_id)
 {
-	sqlite3_stmt *stmt;
-	char *sql = "DELETE FROM " table_main " AS main WHERE main.p_id = "
-	            "(SELECT pipe.id FROM " table_pipe_client ""
-	            " AS pipe where  pipe.pipe_id = ? AND packet_id = ?)";
-	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
-	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
-	sqlite3_reset(stmt);
-
-	sqlite3_bind_int64(stmt, 1, pipe_id);
-	sqlite3_bind_int64(stmt, 2, packet_id);
-	sqlite3_step(stmt);
-
-	sqlite3_finalize(stmt);
-	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+    remove_mapping(db, "DELETE FROM " table_main " WHERE p_id IN "
+        "(SELECT id FROM " table_pipe_client " WHERE pipe_id = ?) AND packet_id = ?",
+        pipe_id, packet_id, true);
 }
 
 void
 nni_mqtt_qos_db_remove_by_pipe(sqlite3 *db, uint32_t pipe_id)
 {
-	sqlite3_stmt *stmt;
-	char *sql = "DELETE FROM " table_main " AS main WHERE main.p_id = "
-	            "(SELECT pipe.id FROM " table_pipe_client ""
-	            " AS pipe where  pipe.pipe_id = ?)";
-	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
-	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
-	sqlite3_reset(stmt);
-
-	sqlite3_bind_int64(stmt, 1, pipe_id);
-	sqlite3_step(stmt);
-
-	sqlite3_finalize(stmt);
-	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+    remove_mapping(db, "DELETE FROM " table_main " WHERE p_id IN "
+        "(SELECT id FROM " table_pipe_client " WHERE pipe_id = ?)",
+        pipe_id, 0, false);
 }
 
 void
@@ -727,6 +683,7 @@ nni_mqtt_qos_db_foreach(sqlite3 *db, nni_idhash_cb cb)
 	    " AS msg ON main.m_id = msg.id JOIN " table_pipe_client " "
 	    " AS pipe ON main.p_id = pipe.id";
 
+	sqlite3_mutex_enter(sqlite3_db_mutex(db));
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);
@@ -747,6 +704,7 @@ nni_mqtt_qos_db_foreach(sqlite3 *db, nni_idhash_cb cb)
 
 	sqlite3_finalize(stmt);
 	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	sqlite3_mutex_leave(sqlite3_db_mutex(db));
 }
 
 int
@@ -762,6 +720,7 @@ nni_mqtt_qos_db_set_retain(
 		return -1;
 	}
 	sqlite3_stmt *stmt;
+	sqlite3_mutex_enter(sqlite3_db_mutex(db));
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);
@@ -773,6 +732,7 @@ nni_mqtt_qos_db_set_retain(
 
 	sqlite3_finalize(stmt);
 	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	sqlite3_mutex_leave(sqlite3_db_mutex(db));
 	nng_free(blob, len);
 
 	return 0;
@@ -787,6 +747,7 @@ nni_mqtt_qos_db_get_retain(sqlite3 *db, const char *topic)
 
 	sqlite3_stmt *stmt;
 
+	sqlite3_mutex_enter(sqlite3_db_mutex(db));
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);
@@ -812,6 +773,7 @@ nni_mqtt_qos_db_get_retain(sqlite3 *db, const char *topic)
 
 	sqlite3_finalize(stmt);
 	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	sqlite3_mutex_leave(sqlite3_db_mutex(db));
 
 	return msg;
 }
@@ -835,11 +797,13 @@ nni_mqtt_qos_db_find_retain(sqlite3 *db, const char *topic_pattern)
 
 	sqlite3_stmt *stmt;
 
+	sqlite3_mutex_enter(sqlite3_db_mutex(db));
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 
 	int rc = sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	if (rc != SQLITE_OK) {
 		sqlite3_exec(db, "ROLLBACK;", 0, 0, 0);
+		sqlite3_mutex_leave(sqlite3_db_mutex(db));
 		nng_strfree(topic_str);
 		return NULL;
 	}
@@ -848,6 +812,7 @@ nni_mqtt_qos_db_find_retain(sqlite3 *db, const char *topic_pattern)
 	if (rc != SQLITE_OK) {
 		sqlite3_exec(db, "ROLLBACK;", 0, 0, 0);
 		sqlite3_finalize(stmt);
+		sqlite3_mutex_leave(sqlite3_db_mutex(db));
 		nng_strfree(topic_str);
 		return NULL;
 	}
@@ -892,6 +857,7 @@ nni_mqtt_qos_db_find_retain(sqlite3 *db, const char *topic_pattern)
 
 	sqlite3_finalize(stmt);
 	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	sqlite3_mutex_leave(sqlite3_db_mutex(db));
 	for (size_t i = 0; i < cvector_size(expired_topics); i++) {
         nni_mqtt_qos_db_remove_retain(db, expired_topics[i]);
         nng_strfree(expired_topics[i]);
@@ -910,6 +876,7 @@ nni_mqtt_qos_db_remove_retain(sqlite3 *db, const char *topic)
 
 	sqlite3_stmt *stmt;
 
+	sqlite3_mutex_enter(sqlite3_db_mutex(db));
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);
@@ -918,7 +885,9 @@ nni_mqtt_qos_db_remove_retain(sqlite3 *db, const char *topic)
 	sqlite3_step(stmt);
 
 	sqlite3_finalize(stmt);
-	return sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	int commit_rc = sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	sqlite3_mutex_leave(sqlite3_db_mutex(db));
+	return commit_rc;
 }
 
 int
