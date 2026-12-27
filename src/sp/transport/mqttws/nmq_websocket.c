@@ -524,8 +524,15 @@ done:
 				p->err_code = PROTOCOL_ERROR;
 				goto skip;
 			}
-			ack_cmd = CMD_PUBREL;
-			ack     = true;
+			if (p->conf->sqlite.enable && p->ws_param->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
+            int transition=nni_qos_db_ack_wire(p->npipe->nano_qos_db,p->npipe->p_id,packet_id,CMD_PUBREC,reason_code);
+            if(transition<0){rv=NNG_ESTATE;goto skip;}
+            if(transition==2){if(p->qsend_quota<p->ws_param->rx_max)p->qsend_quota++;}
+            if(transition==1 || (transition==0 && reason_code<0x80)){
+                if(transition==0)reason_code=0x92;
+                ack_cmd=CMD_PUBREL;ack=true;
+            } else {property_free(prop);prop=NULL;}
+        } else {ack_cmd=CMD_PUBREL;ack=true;}
 		} else if (cmd == CMD_PUBREL) {
 			if ((rv = nni_mqtt_pubres_decode(vmsg, &packet_id, &reason_code, &prop,
 			        p->ws_param->pro_ver)) != 0) {
@@ -545,7 +552,13 @@ done:
 				p->err_code = PROTOCOL_ERROR;
 				goto skip;
 			}
-			// MQTT V5 flow control
+			if (p->conf->sqlite.enable && p->ws_param->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
+            property_free(prop);prop=NULL;
+            int transition=nni_qos_db_ack_wire(p->npipe->nano_qos_db,p->npipe->p_id,packet_id,cmd,reason_code);
+            if(transition<0){rv=NNG_ESTATE;goto skip;}
+            if(transition==2 && p->qsend_quota<p->ws_param->rx_max)p->qsend_quota++;
+        } else {
+        // MQTT V5 flow control
 			if (p->ws_param->pro_ver == 5) {
 				property_free(prop);
 				p->qsend_quota++;
@@ -563,7 +576,9 @@ done:
 			} else {
 				log_warn("ACK failed! qos msg %d not found!", ackid);
 			}
-		} else if (cmd == CMD_UNSUBSCRIBE) {
+		
+        }
+	} else if (cmd == CMD_UNSUBSCRIBE) {
 			// extract sub id
 			// Remove Subid RAP Topic stored
 			if (nmq_unsubinfo_decode(vmsg, p->npipe->subinfol,
@@ -1054,7 +1069,9 @@ wstran_pipe_send_start_v5(ws_pipe *p, nni_msg *msg, nni_aio *aio)
 	subinfo *info = NULL;
 	nni_msg_alloc(&smsg, 0);
 
-	NNI_LIST_FOREACH (p->npipe->subinfol, info) {
+	uint16_t durable_claim=(uint16_t)(uintptr_t)nni_aio_get_prov_data(aio);
+    bool encoded_claim=false;
+    NNI_LIST_FOREACH (p->npipe->subinfol, info) {
 		if (info->no_local == 1 &&
 		    p->npipe->p_id == nni_msg_get_pipe(msg)) {
 			continue;
@@ -1073,6 +1090,9 @@ wstran_pipe_send_start_v5(ws_pipe *p, nni_msg *msg, nni_aio *aio)
 
 		// === 2. find the matched & striped topic ===
 		if (topic_filtern(sub_topic, eff_topic, eff_tlen)) {
+            int wire_begin=niov;
+            size_t wire_buf_begin=qlength;
+            uint16_t claimed=durable_claim;
 			uint8_t pos = 1, var_extra[2], fixheader, tmp[4] = { 0 };
 			uint8_t proplen[4] = { 0 }, var_subid[5] = { 0 };
 			sub_id    = info->subid;
@@ -1153,7 +1173,7 @@ wstran_pipe_send_start_v5(ws_pipe *p, nni_msg *msg, nni_aio *aio)
 				len_offset = 2;
 				nni_msg *old;
 				pid = (uint16_t) (size_t) nni_aio_get_prov_data(aio);
-				if (pid == 0) {
+				if (!is_sqlite && pid == 0) {
 					pid = nni_pipe_inc_packetid(pipe);
 					nni_msg_clone(msg);
 					if ((old = nni_qos_db_get(is_sqlite,
@@ -1207,6 +1227,13 @@ wstran_pipe_send_start_v5(ws_pipe *p, nni_msg *msg, nni_aio *aio)
 				iov[niov].iov_len = payload_len;
 				niov++;
 			}
+            if (is_sqlite && qos>0) {
+                int persisted=nni_qos_db_queue_wire(pipe->nano_qos_db,pipe->p_id,msg,claimed,qos,&iov[wire_begin],niov-wire_begin,p->conf->sqlite.disk_cache_size);
+                if(persisted!=0){log_error("Durable MQTT5 send queue write failed");nni_msg_free(smsg); nni_msg_free(msg); nni_aio_set_msg(aio,NULL); p->user_txaio=NULL; nni_aio_finish_error(aio,NNG_ESTATE); return;}
+                if(!claimed){niov=wire_begin; qlength=wire_buf_begin;}
+                else encoded_claim=true;
+            }
+
 
 			// === 5. append all packets to smsg，reset niov & index ===
 			for (int i = 0; i < niov; i++) {
@@ -1214,8 +1241,11 @@ wstran_pipe_send_start_v5(ws_pipe *p, nni_msg *msg, nni_aio *aio)
 			}
 			niov    = 0;
 			qlength = 0;
+            if(is_sqlite && claimed)break;
 		}
 	}
+
+    if(is_sqlite && durable_claim && !encoded_claim){log_error("Durable original has no eligible QoS subscription; retain it for session recovery");nni_msg_free(smsg); nni_msg_free(msg); nni_aio_set_msg(aio,NULL); p->user_txaio=NULL; nni_aio_finish_error(aio,NNG_ESTATE); return;}
 
 	nni_msg_free(msg);
 	msg = smsg;
@@ -1230,7 +1260,7 @@ wstran_pipe_send_start_v5(ws_pipe *p, nni_msg *msg, nni_aio *aio)
 	}
 
 	// MQTT V5 flow control
-	if (qos > 0) {
+	if (!is_sqlite && qos > 0) {
 		if (p->qsend_quota > 0) {
 			p->qsend_quota--;
 		} else {
@@ -1355,7 +1385,12 @@ wstran_pipe_send(void *arg, nni_aio *aio)
 		}
 
 		if (qos > 0 && p->npipe->nano_qos_db != NULL) {
-			packetid = nni_pipe_inc_packetid(p->npipe);
+			if (p->conf->sqlite.enable && p->ws_param->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
+                int stored=nni_qos_db_queue_original(p->npipe->nano_qos_db,p->npipe->p_id,msg,qos,p->conf->sqlite.disk_cache_size);
+                nni_msg_free(msg);
+                if(stored!=0){nni_mtx_unlock(&p->mtx);nni_aio_set_msg(aio,NULL);nni_aio_finish_error(aio,NNG_ESTATE);return;}
+            } else {
+            packetid = nni_pipe_inc_packetid(p->npipe);
 			nni_msg *tmsg;
 			if ((tmsg = nni_qos_db_get(p->conf->sqlite.enable, p->npipe->nano_qos_db,
 									   p->npipe->p_id, packetid)) != NULL) {
@@ -1368,7 +1403,8 @@ wstran_pipe_send(void *arg, nni_aio *aio)
 			nni_qos_db_remove_oldest(p->conf->sqlite.enable,
 			    p->npipe->nano_qos_db,
 			    p->conf->sqlite.disk_cache_size);
-			log_debug("msg cached for session");
+			 }
+            log_debug("msg cached for session");
 		} else {
 			// only cache QoS messages
 			log_info("Drop msg due to qos == 0");
@@ -1693,6 +1729,16 @@ wstran_pipe_getopt(void *arg, const char *name, void *buf, size_t *szp, nni_type
 
 		nni_mtx_lock(&p->mtx);
 		is_sqlite = p->conf->sqlite.enable;
+        req->preserve_header=false;
+        if (p->conf->sqlite.enable && p->ws_param->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
+            if(p->qsend_quota==0){nni_mtx_unlock(&p->mtx);return NNG_ENOENT;}
+            bool subscribed=p->npipe->subinfol!=NULL && !nni_list_empty(p->npipe->subinfol);
+            int result=nni_qos_db_claim_wire(p->npipe->nano_qos_db,p->npipe->p_id,subscribed,req);
+            if(result==0)p->qsend_quota--;
+            nni_mtx_unlock(&p->mtx);
+            return result;
+        }
+
 		uint32_t qos_duration = p->conf->qos_duration;
 		while (1) {
 			msg = nni_qos_db_get_one(is_sqlite,

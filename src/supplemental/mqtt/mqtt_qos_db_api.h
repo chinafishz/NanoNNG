@@ -12,6 +12,7 @@
 typedef struct {
     uint16_t packet_id;
     nni_msg *msg;
+    bool preserve_header; /* durable queued PUBLISH or raw wire; never force DUP */
 } nmq_req;
 
 #define nni_qos_db_init_sqlite(db, user_path, db_name, is_broker) \
@@ -35,6 +36,10 @@ typedef struct {
 		nni_id_map_init((nni_id_map *) db, lo, hi, randomize); \
 	}
 
+extern int nni_qos_db_queue_wire(void *,uint32_t,nni_msg *,uint16_t,uint8_t,nni_iov *,int,uint64_t);
+extern int nni_qos_db_queue_original(void *,uint32_t,nni_msg *,uint8_t,uint64_t);
+extern int nni_qos_db_claim_wire(void *,uint32_t,bool,nmq_req *);
+extern int nni_qos_db_ack_wire(void *,uint32_t,uint16_t,uint8_t,uint8_t);
 extern void     nni_qos_db_set(bool is_sqlite, void *db, uint32_t pipe_id,
         uint16_t packet_id, nng_msg *msg);
 extern nng_msg *nni_qos_db_get(

@@ -303,3 +303,59 @@ nni_qos_db_reset_client_msg_pipe_id(
 		NNI_ARG_UNUSED(config_name);
 	}
 }
+
+
+int
+nni_qos_db_queue_wire(void *db,uint32_t pipe_id,nni_msg *msg,uint16_t claimed,
+    uint8_t qos,nni_iov *iov,int n,uint64_t limit)
+{
+#if defined(NNG_SUPP_SQLITE) && defined(NNG_HAVE_MQTT_BROKER)
+    nni_msg *wire=NULL;
+    if(nni_msg_alloc(&wire,0)!=0)return NNG_ENOMEM;
+    for(int i=0;i<n;i++) {
+        if(nni_msg_append(wire,iov[i].iov_buf,iov[i].iov_len)!=0){
+            nni_msg_free(wire);return NNG_ENOMEM;
+        }
+    }
+    int rc=claimed ? nni_mqtt_qos_db_encode_claim(db,pipe_id,claimed,qos,nni_msg_body(wire),nni_msg_len(wire)):
+        nni_mqtt_qos_db_enqueue_limited(db,pipe_id,msg,qos,nni_msg_body(wire),nni_msg_len(wire),limit);
+    nni_msg_free(wire);
+    return rc==0?0:NNG_ESTATE;
+#else
+    return NNG_ENOTSUP;
+#endif
+}
+
+int
+nni_qos_db_queue_original(void *db,uint32_t pipe_id,nni_msg *msg,uint8_t qos,uint64_t limit)
+{
+#if defined(NNG_SUPP_SQLITE) && defined(NNG_HAVE_MQTT_BROKER)
+    return nni_mqtt_qos_db_enqueue_limited(db,pipe_id,msg,qos,NULL,0,limit)==0?0:NNG_ESTATE;
+#else
+    return NNG_ENOTSUP;
+#endif
+}
+
+int
+nni_qos_db_claim_wire(void *db,uint32_t pipe_id,bool subscribed,nmq_req *req)
+{
+#if defined(NNG_SUPP_SQLITE) && defined(NNG_HAVE_MQTT_BROKER)
+    bool raw;
+    int rc=nni_mqtt_qos_db_claim(db,pipe_id,subscribed,&req->packet_id,&req->msg,&raw);
+    req->preserve_header=true;
+    if(rc!=0 && rc!=SQLITE_NOTFOUND && rc!=SQLITE_FULL)log_error("Durable MQTT5 queue claim failed: %d",rc);
+    return rc==0?0:(rc==SQLITE_NOTFOUND||rc==SQLITE_FULL?NNG_ENOENT:NNG_ESTATE);
+#else
+    return NNG_ENOTSUP;
+#endif
+}
+
+int
+nni_qos_db_ack_wire(void *db,uint32_t pipe_id,uint16_t pid,uint8_t type,uint8_t reason)
+{
+#if defined(NNG_SUPP_SQLITE) && defined(NNG_HAVE_MQTT_BROKER)
+    return nni_mqtt_qos_db_delivery_ack(db,pipe_id,pid,type,reason);
+#else
+    return -1;
+#endif
+}

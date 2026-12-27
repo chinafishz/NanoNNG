@@ -8,6 +8,7 @@
 #include "supplemental/mqtt/mqtt_msg.h"
 #include <string.h>
 #include <stdlib.h>
+#include <time.h>
 
 #define table_main "t_main"
 #define table_msg "t_msg"
@@ -33,13 +34,11 @@ static int      create_retain_msg_table(sqlite3 *db);
 static char *   get_db_path(
        char *dest_path, const char *user_path, const char *db_name);
 static void    set_db_pragma(sqlite3 *db);
-static void    remove_oldest_msg(
-       sqlite3 *db, const char *table_name, const char *col_name, uint64_t limit) NNG_DEPRECATED;
 static void    remove_oldest_client_msg(sqlite3 *db, const char *table_name,
        uint64_t limit, int info_id);
 static int64_t get_id_by_client_id(sqlite3 *db, const char *client_id);
-static void set_main(sqlite3 *db, uint32_t pipe_id, uint16_t packet_id,
-    uint8_t qos, nni_msg *msg);
+static int set_main(sqlite3 *db, uint32_t pipe_id, uint16_t packet_id,
+    uint8_t qos, nni_msg *msg, bool append, uint8_t wire_qos, const void *wire, size_t wire_len, uint64_t limit);
 
 static int
 create_client_msg_table(sqlite3 *db)
@@ -115,7 +114,9 @@ create_main_table(sqlite3 *db)
 	             " packet_id INTEGER NOT NULL, "
 	             " qos  TINYINT NOT NULL , "
 	             " m_id INTEGER NOT NULL , "
-	             " ts DATETIME DEFAULT CURRENT_TIMESTAMP "
+	             " ts DATETIME DEFAULT CURRENT_TIMESTAMP, "
+                     " stage INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 0, "
+                     " wire_qos INTEGER NOT NULL DEFAULT 0, wire BLOB, expires_at INTEGER "
 	             " );"
                      "CREATE INDEX IF NOT EXISTS idx_qos_main_mid ON " table_main " (m_id);"
                      "CREATE INDEX IF NOT EXISTS idx_qos_main_packet ON " table_main " (p_id, packet_id);"
@@ -138,6 +139,37 @@ create_main_table(sqlite3 *db)
                      " BEGIN SELECT RAISE(ABORT, 'QoS body still referenced'); END;";
 
 	return sqlite3_exec(db, sql, 0, 0, 0);
+}
+
+static int
+ensure_delivery_schema(sqlite3 *db)
+{
+    sqlite3_stmt *st = NULL;
+    bool stage = false;
+    int rc = sqlite3_prepare_v2(db, "PRAGMA table_info(t_main)", -1, &st, NULL);
+    if (rc != SQLITE_OK) return rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW)
+        if (strcmp((const char *)sqlite3_column_text(st,1), "stage") == 0) stage = true;
+    sqlite3_finalize(st); st = NULL;
+    if (rc != SQLITE_DONE) return rc;
+    if (!stage) {
+        rc = sqlite3_prepare_v2(db, "SELECT 1 FROM t_main WHERE m_id>0 LIMIT 1", -1, &st, NULL);
+        if (rc == SQLITE_OK) rc = sqlite3_step(st);
+        sqlite3_finalize(st);
+        if (rc == SQLITE_ROW) {
+            log_error("Legacy nonempty QoS queue has no delivery phase; drain it with the old broker before upgrade");
+            return SQLITE_MISMATCH;
+        }
+        if (rc != SQLITE_DONE) return rc;
+        rc = sqlite3_exec(db, "BEGIN IMMEDIATE;"
+            "ALTER TABLE t_main ADD COLUMN stage INTEGER NOT NULL DEFAULT 0;"
+            "ALTER TABLE t_main ADD COLUMN active INTEGER NOT NULL DEFAULT 0;"
+            "ALTER TABLE t_main ADD COLUMN wire_qos INTEGER NOT NULL DEFAULT 0;"
+            "ALTER TABLE t_main ADD COLUMN wire BLOB;"
+            "ALTER TABLE t_main ADD COLUMN expires_at INTEGER;COMMIT;", NULL,NULL,NULL);
+        if (rc != SQLITE_OK) { sqlite3_exec(db,"ROLLBACK;",NULL,NULL,NULL); return rc; }
+    }
+    return sqlite3_exec(db,"CREATE INDEX IF NOT EXISTS idx_qos_pending ON t_main(p_id,active,id);",NULL,NULL,NULL);
 }
 
 static int
@@ -195,13 +227,17 @@ nni_mqtt_qos_db_init(sqlite3 **db, const char *user_path, const char *db_name, b
 	}
 	set_db_pragma(*db);
 	if (is_broker) {
+        if (sqlite3_exec(*db,"PRAGMA synchronous=FULL;",NULL,NULL,NULL)!=SQLITE_OK) {
+            nni_panic("Cannot enable broker durable commit sync");
+            return;
+        }
 		if (create_msg_table(*db) != 0) {
 			return;
 		}
 		if (create_pipe_client_table(*db) != 0) {
 			return;
 		}
-		if (create_main_table(*db) != 0) {
+		if (create_main_table(*db) != 0 || ensure_delivery_schema(*db) != SQLITE_OK) {
 			nni_panic("Cannot initialize broker QoS reference cleanup: %s", sqlite3_errmsg(*db));
 			return;
 		}
@@ -251,34 +287,11 @@ get_id_by_client_id(sqlite3 *db, const char *client_id)
 	return id;
 }
 
-static void
-remove_oldest_msg(
-    sqlite3 *db, const char *table_name, const char *col_name, uint64_t limit)
-{
-	sqlite3_stmt *stmt;
-	char          sql[256] = { 0 };
-
-	snprintf(sql, 256,
-	    "DELETE FROM %s WHERE %s NOT IN ( SELECT %s FROM %s ORDER BY"
-	    " %s DESC LIMIT ?)",
-	    table_name, col_name, col_name, table_name, col_name);
-
-	sqlite3_mutex_enter(sqlite3_db_mutex(db));
-	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
-	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
-	sqlite3_reset(stmt);
-	sqlite3_bind_int64(stmt, 1, limit);
-	sqlite3_step(stmt);
-	sqlite3_finalize(stmt);
-
-	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
-	sqlite3_mutex_leave(sqlite3_db_mutex(db));
-}
 
 void
 nni_mqtt_qos_db_remove_oldest(sqlite3 *db, uint64_t limit)
 {
-	remove_oldest_msg(db, table_main, "ts", limit);
+	nni_mqtt_qos_db_remove_oldest_and_unused(db, limit);
 }
 
 void
@@ -338,6 +351,32 @@ nni_mqtt_qos_db_update_pipe_by_clientid(
 	sqlite3_mutex_leave(sqlite3_db_mutex(db));
 }
 
+static int
+delivery_exec_client(sqlite3 *db,const char *sql,const char *client_id)
+{
+    sqlite3_stmt *st=NULL; int rc;
+    sqlite3_mutex_enter(sqlite3_db_mutex(db));
+    rc=sqlite3_prepare_v2(db,sql,-1,&st,NULL);
+    if(rc==SQLITE_OK) rc=sqlite3_bind_text(st,1,client_id,-1,SQLITE_TRANSIENT);
+    if(rc==SQLITE_OK) rc=sqlite3_step(st);
+    sqlite3_finalize(st);
+    sqlite3_mutex_leave(sqlite3_db_mutex(db));
+    return rc;
+}
+
+bool
+nni_mqtt_qos_db_has_inflight(sqlite3 *db,const char *client_id)
+{
+    return delivery_exec_client(db,"SELECT 1 FROM t_main WHERE stage>0 AND p_id IN (SELECT id FROM t_pipe_client WHERE client_id=?) LIMIT 1",client_id)==SQLITE_ROW;
+}
+
+void
+nni_mqtt_qos_db_clean_client(sqlite3 *db,const char *client_id)
+{
+    if (delivery_exec_client(db,"DELETE FROM t_main WHERE p_id IN (SELECT id FROM t_pipe_client WHERE client_id=?)",client_id)!=SQLITE_DONE)
+        log_error("Cannot clear previous MQTT session");
+}
+
 void
 nni_mqtt_qos_db_set_pipe(sqlite3 *db, uint32_t pipe_id, const char *client_id)
 {
@@ -350,6 +389,8 @@ nni_mqtt_qos_db_set_pipe(sqlite3 *db, uint32_t pipe_id, const char *client_id)
 		nni_mqtt_qos_db_update_pipe_by_clientid(
 		    db, pipe_id, client_id);
 	}
+    if (delivery_exec_client(db,"UPDATE t_main SET active=0 WHERE p_id IN (SELECT id FROM t_pipe_client WHERE client_id=?)",client_id)!=SQLITE_DONE)
+        log_error("Cannot reset MQTT live delivery markers");
     sqlite3_mutex_leave(sqlite3_db_mutex(db));
 }
 
@@ -434,7 +475,7 @@ nni_mqtt_qos_db_remove_oldest_and_unused(sqlite3 *db, uint64_t limit)
 
 	snprintf(sql, 512,
 	    "DELETE FROM " table_main
-	    " WHERE id NOT IN ( SELECT id FROM " table_main " ORDER BY"
+	    " WHERE wire_qos=0 AND stage=0 AND id NOT IN ( SELECT id FROM " table_main " WHERE wire_qos=0 AND stage=0 ORDER BY"
 	    " ts DESC LIMIT %llu);"
 	    "DELETE FROM " table_msg
 	    " WHERE NOT EXISTS (SELECT 1 FROM " table_main
@@ -464,15 +505,100 @@ nni_mqtt_qos_db_set(
 {
 	uint8_t  qos = MQTT_DB_GET_QOS_BITS(msg);
 	nni_msg *m   = MQTT_DB_GET_MSG_POINTER(msg);
-	set_main(db, pipe_id, packet_id, qos, m);
+	(void) set_main(db, pipe_id, packet_id, qos, m, false, 0, NULL, 0, UINT64_MAX);
+}
+
+
+/* Locate the four-byte Message Expiry value in a bounded PUBLISH body.
+ * Only legal MQTT5 PUBLISH properties are accepted. Return SIZE_MAX if
+ * absent or malformed. Header and packet ID are handled by the caller. */
+static bool
+delivery_vint(const uint8_t *buf,size_t len,size_t *off,uint32_t *val)
+{
+    *val=0;
+    for(unsigned i=0;i<4;i++){
+        if(*off>=len)return false;
+        uint8_t b=buf[(*off)++];
+        *val|=(uint32_t)(b&127)<<(7*i);
+        if(!(b&128))return true;
+    }
+    return false;
+}
+static size_t
+delivery_expiry_pos(const uint8_t *body,size_t len,uint8_t qos)
+{
+    if(len<2)return SIZE_MAX;
+    size_t off=2+((size_t)body[0]<<8)+body[1]+(qos?2:0);
+    uint32_t props;
+    if(off>len || !delivery_vint(body,len,&off,&props) || props>len-off)return SIZE_MAX;
+    size_t end=off+props;
+    while(off<end){
+        uint8_t type=body[off++];
+        size_t n=0;
+        switch(type){
+        case 0x01: n=1;break;
+        case 0x02: return end-off>=4?off:SIZE_MAX;
+        case 0x23: n=2;break;
+        case 0x03:case 0x08:case 0x09:case 0x26:
+            for(unsigned i=0;i<(type==0x26?2u:1u);i++){
+                if(end-off<2)return SIZE_MAX;
+                n=2+((size_t)body[off]<<8)+body[off+1];
+                if(n>end-off)return SIZE_MAX;
+                off+=n;
+            }
+            continue;
+        case 0x0b: {uint32_t unused;if(!delivery_vint(body,end,&off,&unused))return SIZE_MAX;continue;}
+        default:return SIZE_MAX;
+        }
+        if(n>end-off)return SIZE_MAX;
+        off+=n;
+    }
+    return SIZE_MAX;
+}
+static size_t
+delivery_wire_body(const uint8_t *wire,size_t len)
+{
+    if(len<2 || (wire[0]&0xf0)!=CMD_PUBLISH)return SIZE_MAX;
+    size_t off=1;uint32_t rem;
+    if(!delivery_vint(wire,len,&off,&rem) || rem!=len-off)return SIZE_MAX;
+    return off;
+}
+static int64_t
+delivery_expiration(nni_msg *msg,const void *wire,size_t len)
+{
+    const uint8_t *body;size_t n,off=0;uint8_t qos;
+    if(wire){
+        const uint8_t *b=wire;off=delivery_wire_body(b,len);
+        if(off==SIZE_MAX)return -1;
+        body=b+off;n=len-off;qos=(b[0]&6)>>1;
+    }else{
+        if(nni_msg_cmd_type(msg)!=CMD_PUBLISH_V5)return -1;
+        body=nni_msg_body(msg);n=nni_msg_len(msg);qos=nni_msg_get_pub_qos(msg);
+    }
+    size_t pos=delivery_expiry_pos(body,n,qos);
+    if(pos==SIZE_MAX)return -1;
+    uint32_t ttl;NNI_GET32(body+pos,ttl);
+    return (int64_t)time(NULL)+ttl;
+}
+static void
+delivery_reduce_expiry(uint8_t *body,size_t len,uint8_t qos,int64_t expires)
+{
+    if(expires<0)return;
+    size_t pos=delivery_expiry_pos(body,len,qos);
+    if(pos==SIZE_MAX)return;
+    int64_t remain=expires-(int64_t)time(NULL);
+    uint32_t ttl=remain>0?(remain>UINT32_MAX?UINT32_MAX:(uint32_t)remain):0;
+    uint32_t old;NNI_GET32(body+pos,old);
+    if(ttl>old)ttl=old; // do not extend expiry on clock correction
+    NNI_PUT32(body+pos,ttl);
 }
 
 // Serialize a complete mapping write with the connection mutex. The same
 // connection is shared by the broker pipes; SQLite's per-call mutex alone
 // does not protect a multi-statement transaction.
-static void
+static int
 set_main(sqlite3 *db, uint32_t pipe_id, uint16_t packet_id, uint8_t qos,
-    nni_msg *msg)
+    nni_msg *msg, bool append, uint8_t wire_qos, const void *wire, size_t wire_len, uint64_t limit)
 {
     size_t len = 0;
     uint8_t *blob = nni_msg_serialize(msg, &len);
@@ -482,7 +608,7 @@ set_main(sqlite3 *db, uint32_t pipe_id, uint16_t packet_id, uint8_t qos,
     bool in_tx = false;
     if (blob == NULL) {
         log_error("Cannot serialize QoS message for durable queue");
-        return;
+        return SQLITE_NOMEM;
     }
 
     sqlite3_mutex_enter(sqlite3_db_mutex(db));
@@ -501,6 +627,14 @@ set_main(sqlite3 *db, uint32_t pipe_id, uint16_t packet_id, uint8_t qos,
     p_id = sqlite3_column_int64(stmt, 0);
     QOS_FINALIZE();
 
+    if (append && limit < INT64_MAX) {
+        QOS_SQL(sqlite3_prepare_v2(db, "SELECT count(*) FROM t_main WHERE m_id>0", -1, &stmt, NULL));
+        rc=sqlite3_step(stmt);
+        if(rc!=SQLITE_ROW)goto done;
+        uint64_t used=sqlite3_column_int64(stmt,0);
+        QOS_FINALIZE();
+        if(used>=limit){rc=SQLITE_FULL;goto done;}
+    }
     QOS_SQL(sqlite3_prepare_v2(db, "SELECT id FROM " table_msg
         " WHERE data = ? LIMIT 1", -1, &stmt, NULL));
     QOS_SQL(sqlite3_bind_blob64(stmt, 1, blob, len, SQLITE_STATIC));
@@ -518,22 +652,29 @@ set_main(sqlite3 *db, uint32_t pipe_id, uint16_t packet_id, uint8_t qos,
 
     // UPDATE fires the reference-safe GC trigger only for a replaced body.
     // If no mapping exists, insert one while still holding the transaction.
-    QOS_SQL(sqlite3_prepare_v2(db, "UPDATE " table_main
-        " SET qos = ?, m_id = ? WHERE p_id = ? AND packet_id = ?",
-        -1, &stmt, NULL));
-    QOS_SQL(sqlite3_bind_int(stmt, 1, qos));
-    QOS_SQL(sqlite3_bind_int64(stmt, 2, msg_id));
-    QOS_SQL(sqlite3_bind_int64(stmt, 3, p_id));
-    QOS_SQL(sqlite3_bind_int(stmt, 4, packet_id));
-    QOS_WRITE();
-    if (sqlite3_changes(db) == 0) {
+    if (!append) {
+        QOS_SQL(sqlite3_prepare_v2(db, "UPDATE " table_main
+            " SET qos = ?, m_id = ? WHERE p_id = ? AND packet_id = ?",
+            -1, &stmt, NULL));
+        QOS_SQL(sqlite3_bind_int(stmt, 1, qos));
+        QOS_SQL(sqlite3_bind_int64(stmt, 2, msg_id));
+        QOS_SQL(sqlite3_bind_int64(stmt, 3, p_id));
+        QOS_SQL(sqlite3_bind_int(stmt, 4, packet_id));
+        QOS_WRITE();
+    }
+    if (append || sqlite3_changes(db) == 0) {
         QOS_SQL(sqlite3_prepare_v2(db, "INSERT INTO " table_main
-            " (p_id, packet_id, qos, m_id) VALUES (?, ?, ?, ?)",
+            " (p_id, packet_id, qos, m_id, wire_qos, wire, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
             -1, &stmt, NULL));
         QOS_SQL(sqlite3_bind_int64(stmt, 1, p_id));
         QOS_SQL(sqlite3_bind_int(stmt, 2, packet_id));
         QOS_SQL(sqlite3_bind_int(stmt, 3, qos));
         QOS_SQL(sqlite3_bind_int64(stmt, 4, msg_id));
+        QOS_SQL(sqlite3_bind_int(stmt, 5, wire_qos));
+        if (wire != NULL) QOS_SQL(sqlite3_bind_blob64(stmt, 6, wire, wire_len, SQLITE_STATIC));
+        else QOS_SQL(sqlite3_bind_null(stmt, 6));
+        int64_t expires=append?delivery_expiration(msg,wire,wire_len):-1;
+        if(expires>=0)QOS_SQL(sqlite3_bind_int64(stmt,7,expires));else QOS_SQL(sqlite3_bind_null(stmt,7));
         QOS_WRITE();
     }
     if ((rc = sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL)) == SQLITE_OK)
@@ -553,6 +694,173 @@ done:
 #undef QOS_SQL
 #undef QOS_FINALIZE
 #undef QOS_WRITE
+    return rc == SQLITE_OK ? 0 : rc;
+}
+
+int
+nni_mqtt_qos_db_enqueue(sqlite3 *db,uint32_t pipe_id,nni_msg *msg,
+    uint8_t wire_qos,const void *wire,size_t wire_len)
+{
+    if (db==NULL || wire_qos<1 || wire_qos>2) return SQLITE_MISUSE;
+    return set_main(db,pipe_id,0,0,msg,true,wire_qos,wire,wire_len,UINT64_MAX);
+}
+
+int
+nni_mqtt_qos_db_enqueue_limited(sqlite3 *db,uint32_t pipe_id,nni_msg *msg,
+    uint8_t qos,const void *wire,size_t len,uint64_t limit)
+{
+    if(!db || qos<1 || qos>2)return SQLITE_MISUSE;
+    return set_main(db,pipe_id,0,0,msg,true,qos,wire,len,limit);
+}
+
+/* An offline original is encoded by the transport after claiming its ID.
+ * Persist the exact outgoing packet before handing bytes to the socket. */
+int
+nni_mqtt_qos_db_encode_claim(sqlite3 *db,uint32_t pipe_id,uint16_t pid,
+    uint8_t qos,const void *wire,size_t len)
+{
+    sqlite3_stmt *st=NULL;
+    int rc;
+    sqlite3_mutex_enter(sqlite3_db_mutex(db));
+    rc=sqlite3_prepare_v2(db,"UPDATE t_main SET stage=1,wire_qos=?,wire=? WHERE p_id IN "
+        "(SELECT id FROM t_pipe_client WHERE pipe_id=?) AND packet_id=? AND active=1 AND stage=0",-1,&st,NULL);
+    if(rc==SQLITE_OK) rc=sqlite3_bind_int(st,1,qos);
+    if(rc==SQLITE_OK) rc=sqlite3_bind_blob64(st,2,wire,len,SQLITE_TRANSIENT);
+    if(rc==SQLITE_OK) rc=sqlite3_bind_int64(st,3,pipe_id);
+    if(rc==SQLITE_OK) rc=sqlite3_bind_int(st,4,pid);
+    if(rc==SQLITE_OK) rc=sqlite3_step(st);
+    bool ok=rc==SQLITE_DONE && sqlite3_changes(db)==1;
+    sqlite3_finalize(st);
+    sqlite3_mutex_leave(sqlite3_db_mutex(db));
+    return ok?0:SQLITE_ERROR;
+}
+
+static uint16_t
+delivery_free_pid(sqlite3 *db,int64_t sid,uint16_t start)
+{
+    sqlite3_stmt *st=NULL;
+    uint16_t result=0;
+    if (sqlite3_prepare_v2(db,"SELECT 1 FROM t_main WHERE p_id=? AND packet_id=? LIMIT 1",-1,&st,NULL)!=SQLITE_OK) return 0;
+    uint16_t id=start?start:1;
+    for(unsigned n=0;n<65535;n++) {
+        sqlite3_reset(st);
+        if(sqlite3_bind_int64(st,1,sid)!=SQLITE_OK || sqlite3_bind_int(st,2,id)!=SQLITE_OK) break;
+        int rc=sqlite3_step(st);
+        if(rc==SQLITE_DONE){result=id;break;}
+        if(rc!=SQLITE_ROW)break;
+        id=id==65535?1:id+1;
+    }
+    sqlite3_finalize(st);
+    return result;
+}
+
+/* Returns a raw wire packet for live queued or resumed deliveries. If an
+ * offline original has not yet been encoded, returns the original message
+ * with a reserved ID; encode_claim completes the stage transaction. */
+int
+nni_mqtt_qos_db_claim(sqlite3 *db,uint32_t pipe_id,bool subscribed,
+    uint16_t *packet_id,nni_msg **out,bool *raw)
+{
+    sqlite3_stmt *st=NULL; int rc=SQLITE_ERROR;
+    int64_t row=0,sid=0;
+    int phase=0, next_phase=0;
+    uint16_t id=0;
+    nni_msg *msg=NULL; bool tx=false, raw_packet=false;
+    *out=NULL;*raw=false;
+    sqlite3_mutex_enter(sqlite3_db_mutex(db));
+    if(sqlite3_exec(db,"BEGIN IMMEDIATE;",NULL,NULL,NULL)!=SQLITE_OK) goto end;
+    tx=true;
+    if(sqlite3_prepare_v2(db,"DELETE FROM t_main WHERE p_id IN (SELECT id FROM t_pipe_client WHERE pipe_id=?) AND stage=0 AND active=0 AND expires_at IS NOT NULL AND expires_at<=?",-1,&st,NULL)!=SQLITE_OK)goto end;
+    if(sqlite3_bind_int64(st,1,pipe_id)!=SQLITE_OK || sqlite3_bind_int64(st,2,(int64_t)time(NULL))!=SQLITE_OK || sqlite3_step(st)!=SQLITE_DONE){rc=SQLITE_ERROR;goto end;}
+    sqlite3_finalize(st);st=NULL;
+    if(sqlite3_prepare_v2(db,"SELECT m.id,m.p_id,m.packet_id,m.stage,m.wire,b.data,m.expires_at FROM t_main m "
+        "JOIN t_pipe_client p ON p.id=m.p_id JOIN t_msg b ON b.id=m.m_id "
+        "WHERE p.pipe_id=? AND m.active=0 AND (m.wire IS NOT NULL OR m.stage=2 OR ?) "
+        "ORDER BY CASE WHEN m.stage>0 THEN 0 ELSE 1 END,m.id LIMIT 1",-1,&st,NULL)!=SQLITE_OK) goto end;
+    if(sqlite3_bind_int64(st,1,pipe_id)!=SQLITE_OK || sqlite3_bind_int(st,2,subscribed)!=SQLITE_OK)goto end;
+    rc=sqlite3_step(st);
+    if(rc==SQLITE_DONE){
+        sqlite3_finalize(st);st=NULL;
+        rc=sqlite3_exec(db,"COMMIT;",NULL,NULL,NULL);
+        if(rc==SQLITE_OK){tx=false;rc=SQLITE_NOTFOUND;}
+        goto end;
+    }
+    if(rc!=SQLITE_ROW)goto end;
+    row=sqlite3_column_int64(st,0);sid=sqlite3_column_int64(st,1);
+    id=sqlite3_column_int(st,2);phase=sqlite3_column_int(st,3);
+    int64_t expires=sqlite3_column_type(st,6)==SQLITE_NULL?-1:sqlite3_column_int64(st,6);
+    if(id==0)id=delivery_free_pid(db,sid,*packet_id);
+    if(id==0){rc=SQLITE_FULL;goto end;}
+    next_phase=phase;
+    if(phase==2){
+        uint8_t buf[]={0x62,0x02,(uint8_t)(id>>8),(uint8_t)id};
+        if(nni_msg_alloc(&msg,0)!=0 || nni_msg_append(msg,buf,sizeof(buf))!=0){rc=SQLITE_NOMEM;goto end;}
+        raw_packet=true;
+    } else if(sqlite3_column_type(st,4)!=SQLITE_NULL){
+        size_t len=sqlite3_column_bytes(st,4);
+        const uint8_t *src=sqlite3_column_blob(st,4);
+        if(nni_msg_alloc(&msg,0)!=0 || nni_msg_append(msg,src,len)!=0){rc=SQLITE_NOMEM;goto end;}
+        uint8_t *b=nni_msg_body(msg);
+        size_t body_offset=delivery_wire_body(b,len),off=body_offset;
+        if(off==SIZE_MAX || off+2>len || ((b[0]&6)>>1)==0 || ((b[0]&6)>>1)>2){rc=SQLITE_CORRUPT;goto end;}
+        delivery_reduce_expiry(b+body_offset,len-body_offset,(b[0]&6)>>1,expires);
+        size_t topic=((size_t)b[off]<<8)|b[off+1];
+        off+=2+topic;
+        if(off+2>len){rc=SQLITE_CORRUPT;goto end;}
+        b[off]=id>>8;b[off+1]=id&255;
+        if(phase==1)b[0]|=0x08;else b[0]&=~0x08;
+        raw_packet=true;next_phase=1;
+    } else {
+        if(phase!=0){rc=SQLITE_CORRUPT;goto end;}
+        const uint8_t *data=sqlite3_column_blob(st,5);
+        size_t len=sqlite3_column_bytes(st,5);
+        msg=nni_msg_deserialize((uint8_t*)data,len);
+        if(!msg){rc=SQLITE_NOMEM;goto end;}
+        if(nni_msg_header_len(msg)>0)((uint8_t*)nni_msg_header(msg))[0]&=~0x08;
+        if(nni_msg_cmd_type(msg)==CMD_PUBLISH_V5)
+            delivery_reduce_expiry(nni_msg_body(msg),nni_msg_len(msg),nni_msg_get_pub_qos(msg),expires);
+    }
+    sqlite3_finalize(st);st=NULL;
+    if(sqlite3_prepare_v2(db,"UPDATE t_main SET packet_id=?,stage=?,active=1 WHERE id=? AND active=0",-1,&st,NULL)!=SQLITE_OK){rc=SQLITE_ERROR;goto end;}
+    if(sqlite3_bind_int(st,1,id)!=SQLITE_OK || sqlite3_bind_int(st,2,next_phase)!=SQLITE_OK ||
+        sqlite3_bind_int64(st,3,row)!=SQLITE_OK || sqlite3_step(st)!=SQLITE_DONE || sqlite3_changes(db)!=1){rc=SQLITE_ERROR;goto end;}
+    sqlite3_finalize(st);st=NULL;
+    rc=sqlite3_exec(db,"COMMIT;",NULL,NULL,NULL);
+    if(rc==SQLITE_OK){tx=false;*out=msg;*raw=raw_packet;*packet_id=id;msg=NULL;}
+end:
+    sqlite3_finalize(st);
+    if(tx)sqlite3_exec(db,"ROLLBACK;",NULL,NULL,NULL);
+    sqlite3_mutex_leave(sqlite3_db_mutex(db));
+    if(msg)nni_msg_free(msg);
+    return rc;
+}
+
+/* ACK state transition and ownership release are atomic and exact. 1:
+ * matching PUBREC (send PUBREL), 2: final ACK (release one credit), 0:
+ * no matching stage/ID, -1: SQL failure (do not acknowledge). */
+int
+nni_mqtt_qos_db_delivery_ack(sqlite3 *db,uint32_t pipe_id,uint16_t pid,
+    uint8_t type,uint8_t reason)
+{
+    sqlite3_stmt *st=NULL;int rc, result=0;
+    const char *sql;
+    if(type==CMD_PUBREC && reason<0x80)
+        sql="UPDATE t_main SET stage=2 WHERE p_id IN (SELECT id FROM t_pipe_client WHERE pipe_id=?) AND packet_id=? AND active=1 AND stage IN (1,2) AND wire_qos=2";
+    else if(type==CMD_PUBCOMP)
+        sql="DELETE FROM t_main WHERE p_id IN (SELECT id FROM t_pipe_client WHERE pipe_id=?) AND packet_id=? AND active=1 AND stage=2 AND wire_qos=2";
+    else if(type==CMD_PUBACK)
+        sql="DELETE FROM t_main WHERE p_id IN (SELECT id FROM t_pipe_client WHERE pipe_id=?) AND packet_id=? AND active=1 AND stage=1 AND wire_qos=1";
+    else if(type==CMD_PUBREC)
+        sql="DELETE FROM t_main WHERE p_id IN (SELECT id FROM t_pipe_client WHERE pipe_id=?) AND packet_id=? AND active=1 AND stage=1 AND wire_qos=2";
+    else return 0;
+    sqlite3_mutex_enter(sqlite3_db_mutex(db));
+    rc=sqlite3_prepare_v2(db,sql,-1,&st,NULL);
+    if(rc==SQLITE_OK)rc=sqlite3_bind_int64(st,1,pipe_id);
+    if(rc==SQLITE_OK)rc=sqlite3_bind_int(st,2,pid);
+    if(rc==SQLITE_OK)rc=sqlite3_step(st);
+    if(rc!=SQLITE_DONE)result=-1;
+    else if(sqlite3_changes(db)==1)result=(type==CMD_PUBREC && reason<0x80)?1:2;
+    sqlite3_finalize(st);sqlite3_mutex_leave(sqlite3_db_mutex(db));return result;
 }
 
 nni_msg *
@@ -600,13 +908,14 @@ nni_mqtt_qos_db_get_one(sqlite3 *db, uint32_t pipe_id, uint16_t *packet_id)
 	nni_msg *     msg = NULL;
 	uint8_t       qos = 0;
 	sqlite3_stmt *stmt;
+    int64_t row=0,sid=0;
 
 	char sql[] =
-	    "SELECT main.packet_id, main.qos, msg.data FROM " table_pipe_client
+	    "SELECT main.packet_id, main.qos, msg.data, main.id, main.p_id FROM " table_pipe_client
 	    " AS pipe JOIN "
 	    "" table_main " AS main ON  main.p_id = pipe.id JOIN " table_msg ""
 	    " AS msg ON "
-	    " main.m_id = msg.id WHERE pipe.pipe_id = ? AND main.m_id > 0 "
+	    " main.m_id = msg.id WHERE pipe.pipe_id = ? AND main.m_id > 0 AND main.stage=0 "
 	    "ORDER BY main.id LIMIT 1";
 
 	sqlite3_mutex_enter(sqlite3_db_mutex(db));
@@ -619,6 +928,7 @@ nni_mqtt_qos_db_get_one(sqlite3 *db, uint32_t pipe_id, uint16_t *packet_id)
 
 	if (SQLITE_ROW == sqlite3_step(stmt)) {
 		*packet_id     = sqlite3_column_int64(stmt, 0);
+        if(*packet_id==0){row=sqlite3_column_int64(stmt,3);sid=sqlite3_column_int64(stmt,4);}
 		qos            = sqlite3_column_int(stmt, 1);
 		size_t   nbyte = (size_t) sqlite3_column_bytes16(stmt, 2);
 		uint8_t *bytes = sqlite3_malloc(nbyte);
@@ -629,7 +939,16 @@ nni_mqtt_qos_db_get_one(sqlite3 *db, uint32_t pipe_id, uint16_t *packet_id)
 		sqlite3_free(bytes);
 	}
 	sqlite3_finalize(stmt);
-	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+    if(row && msg){
+        uint16_t id=delivery_free_pid(db,sid,1);
+        int ok=SQLITE_ERROR;
+        if(id && sqlite3_prepare_v2(db,"UPDATE t_main SET packet_id=? WHERE id=? AND packet_id=0",-1,&stmt,NULL)==SQLITE_OK){
+            sqlite3_bind_int(stmt,1,id);sqlite3_bind_int64(stmt,2,row);ok=sqlite3_step(stmt);sqlite3_finalize(stmt);
+        }
+        if(ok==SQLITE_DONE)*packet_id=id;
+        else{nni_msg_free(MQTT_DB_GET_MSG_POINTER(msg));msg=NULL;}
+    }
+    sqlite3_exec(db, "COMMIT;", 0, 0, 0);
 	sqlite3_mutex_leave(sqlite3_db_mutex(db));
 
 	return msg;

@@ -1029,7 +1029,96 @@ test_shared_qos_ack(void)
     remove(path);
 }
 
+
+static void
+test_delivery_phase_and_wrap(void)
+{
+    sqlite3 *db=NULL;
+    const char *path="qos_phase_test.db";
+    remove(path);
+    nni_mqtt_qos_db_init(&db,NULL,path,true);
+    nni_mqtt_qos_db_set_pipe(db,3001,"A");
+    nni_mqtt_qos_db_set_pipe(db,3002,"B");
+    nni_msg *m=shared_msg("payload");
+    // QoS2 PUBLISH template: topic t, unassigned packet ID, no property, one byte body.
+    uint8_t wire[]={0x34,0x07,0,1,'t',0,0,0,'x'};
+    NUTS_ASSERT(nni_mqtt_qos_db_enqueue(db,3001,m,2,wire,sizeof(wire))==0);
+    NUTS_ASSERT(nni_mqtt_qos_db_enqueue(db,3001,m,2,wire,sizeof(wire))==0);
+    NUTS_ASSERT(nni_mqtt_qos_db_enqueue(db,3002,m,2,wire,sizeof(wire))==0);
+    shared_assert_counts(db,3,1);
+    uint16_t pid=65535; nni_msg *out=NULL;bool raw=false;
+    NUTS_ASSERT(nni_mqtt_qos_db_claim(db,3001,true,&pid,&out,&raw)==0);
+    TEST_CHECK(pid==65535 && raw);
+    TEST_CHECK(((uint8_t*)nni_msg_body(out))[0]==0x34);
+    nni_msg_free(out);
+    TEST_CHECK(nni_mqtt_qos_db_delivery_ack(db,3001,pid,CMD_PUBCOMP,0)==0);
+    TEST_CHECK(nni_mqtt_qos_db_delivery_ack(db,3001,pid,CMD_PUBACK,0)==0);
+    TEST_CHECK(nni_mqtt_qos_db_delivery_ack(db,3001,pid,CMD_PUBREC,0)==1);
+    TEST_CHECK(nni_mqtt_qos_db_delivery_ack(db,3001,pid,CMD_PUBREC,0)==1);
+    // Same allocator starting point, first ID still has an in-flight phase.
+    pid=65535;out=NULL;
+    NUTS_ASSERT(nni_mqtt_qos_db_claim(db,3001,true,&pid,&out,&raw)==0);
+    TEST_CHECK(pid==1 && raw);
+    nni_msg_free(out);
+    TEST_CHECK(nni_mqtt_qos_db_claim(db,3001,true,&pid,&out,&raw)==SQLITE_NOTFOUND);
+    // Recovery: PUBREL for the first row, PUBLISH+DUP for the second,
+    // both using original IDs; never retire other client's shared body.
+    nni_mqtt_qos_db_close(db);
+    nni_mqtt_qos_db_init(&db,NULL,path,true);
+    nni_mqtt_qos_db_set_pipe(db,3003,"A");
+    pid=7;out=NULL;
+    NUTS_ASSERT(nni_mqtt_qos_db_claim(db,3003,false,&pid,&out,&raw)==0);
+    TEST_CHECK(pid==65535 && raw && nni_msg_len(out)==4 &&
+        ((uint8_t*)nni_msg_body(out))[0]==0x62);
+    nni_msg_free(out);
+    TEST_CHECK(nni_mqtt_qos_db_delivery_ack(db,3003,pid,CMD_PUBCOMP,0)==2);
+    TEST_CHECK(nni_mqtt_qos_db_delivery_ack(db,3003,pid,CMD_PUBCOMP,0)==0);
+    shared_assert_counts(db,2,1);
+    pid=7;out=NULL;
+    NUTS_ASSERT(nni_mqtt_qos_db_claim(db,3003,false,&pid,&out,&raw)==0);
+    TEST_CHECK(pid==1 && raw && ((uint8_t*)nni_msg_body(out))[0]==0x3c);
+    nni_msg_free(out);
+    TEST_CHECK(nni_mqtt_qos_db_delivery_ack(db,3003,pid,CMD_PUBREC,0x80)==2);
+    shared_assert_counts(db,1,1);
+    pid=1;out=NULL;
+    NUTS_ASSERT(nni_mqtt_qos_db_claim(db,3002,false,&pid,&out,&raw)==0);
+    TEST_CHECK(((uint8_t*)nni_msg_body(out))[0]==0x34);
+    nni_msg_free(out);
+    TEST_CHECK(nni_mqtt_qos_db_delivery_ack(db,3002,pid,CMD_PUBREC,0)==1);
+    TEST_CHECK(nni_mqtt_qos_db_delivery_ack(db,3002,pid,CMD_PUBCOMP,0)==2);
+    shared_assert_counts(db,0,0);
+    nni_msg_free(m);nni_mqtt_qos_db_close(db);remove(path);
+}
+
+
+static void
+test_delivery_cap_and_expiry(void)
+{
+    sqlite3 *db=NULL;
+    const char *path="qos_phase_cap_test.db";remove(path);
+    nni_mqtt_qos_db_init(&db,NULL,path,true);
+    nni_mqtt_qos_db_set_pipe(db,3001,"A");
+    nni_msg *m=shared_msg("payload");
+    uint8_t expired[]={0x34,0x0c,0,1,'t',0,0,5,0x02,0,0,0,0,'x'};
+    uint8_t valid[]={0x34,0x07,0,1,'t',0,0,0,'x'};
+    NUTS_ASSERT(nni_mqtt_qos_db_enqueue_limited(db,3001,m,2,expired,sizeof(expired),2)==0);
+    NUTS_ASSERT(nni_mqtt_qos_db_enqueue_limited(db,3001,m,2,valid,sizeof(valid),2)==0);
+    TEST_CHECK(nni_mqtt_qos_db_enqueue_limited(db,3001,m,2,valid,sizeof(valid),2)==SQLITE_FULL);
+    shared_assert_counts(db,2,1);
+    uint16_t pid=1;nni_msg *out=NULL;bool raw=false;
+    NUTS_ASSERT(nni_mqtt_qos_db_claim(db,3001,true,&pid,&out,&raw)==0);
+    TEST_CHECK(raw && nni_msg_len(out)==sizeof(valid));
+    nni_msg_free(out);
+    shared_assert_counts(db,1,1);
+    TEST_CHECK(nni_mqtt_qos_db_delivery_ack(db,3001,pid,CMD_PUBREC,0)==1);
+    TEST_CHECK(nni_mqtt_qos_db_delivery_ack(db,3001,pid,CMD_PUBCOMP,0)==2);
+    shared_assert_counts(db,0,0);
+    nni_msg_free(m);nni_mqtt_qos_db_close(db);remove(path);
+}
+
 TEST_LIST = {
+    {"db_delivery_cap_and_expiry",test_delivery_cap_and_expiry},
+    {"db_delivery_phase_and_wrap",test_delivery_phase_and_wrap},
     { "db_shared_qos_ack", test_shared_qos_ack },
 	{ "db_init", test_db_init },
 	{ "db_pipe_set", test_pipe_set },

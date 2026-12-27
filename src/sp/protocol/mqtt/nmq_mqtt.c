@@ -170,6 +170,26 @@ nano_nni_lmq_fini(nni_lmq *lmq)
 	nni_free(lmq->lmq_msgs, lmq->lmq_alloc * sizeof(nng_msg *));
 }
 
+/* Caller holds p->lk. SQLite MQTT5 GET_QOS_RESEND now means claim
+ * an unsent delivery or resume a persisted protocol phase on this connection;
+ * it never returns an active in-flight row merely because a timer elapsed. */
+static bool
+nano_pipe_drain_qos(nano_pipe *p)
+{
+    if(p->busy || !p->connacked || nni_atomic_get_bool(&p->closed))return false;
+    nmq_req req={.packet_id=p->rid,.msg=NULL,.preserve_header=false};
+    size_t sz=sizeof(req);
+    int rv=nni_pipe_getopt(p->pipe,NMQ_OPT_MQTT_GET_QOS_RESEND,&req,&sz,NNI_TYPE_OPAQUE);
+    if(rv!=0 || req.msg==NULL)return false;
+    p->busy=true;
+    if(!req.preserve_header)nano_msg_set_dup(req.msg);
+    p->rid=req.packet_id==UINT16_MAX?1:req.packet_id+1;
+    nni_aio_set_prov_data(&p->aio_send,(void*)(uintptr_t)req.packet_id);
+    nni_aio_set_msg(&p->aio_send,req.msg);
+    nni_pipe_send(p->pipe,&p->aio_send);
+    return true;
+}
+
 static void
 nano_pipe_timer_cb(void *arg)
 {
@@ -258,28 +278,7 @@ nano_pipe_timer_cb(void *arg)
 	}
 	p->ka_refresh++;
 
-	if (!p->busy && p->connacked) {
-		nmq_req req;
-		uint16_t       pid = p->rid;
-		req.packet_id  = pid;
-		req.msg = NULL;
-		size_t         sz = sizeof(nmq_req);
-		int rv_opt = nni_pipe_getopt(p->pipe, NMQ_OPT_MQTT_GET_QOS_RESEND,
-		    &req, &sz, NNI_TYPE_OPAQUE);
-		if (rv_opt == 0 && req.msg != NULL) {
-			nni_msg *rmsg = req.msg;
-			uint16_t real_pid  = req.packet_id;
-			p->rid        = real_pid == 0xFFFF ? 1 : real_pid + 1;
-			p->busy       = true;
-			nano_msg_set_dup(rmsg);
-			nni_aio_set_prov_data(
-			    &p->aio_send, (void *) (uintptr_t) real_pid);
-			nni_aio_set_msg(&p->aio_send, rmsg);
-			log_info("resending qos msg id %u to pipe %u",
-				pid, p->id);
-			nni_pipe_send(p->pipe, &p->aio_send);
-		}
-	}
+	(void)nano_pipe_drain_qos(p);
 	nni_sleep_aio(qos_duration * 1000, &p->aio_timer);
 	nni_mtx_unlock(&p->lk);
 	return;
@@ -400,11 +399,15 @@ nano_ctx_send(void *arg, nni_aio *aio)
 		if (qos_db != NULL) {
 			if (nni_msg_get_type(msg) == CMD_PUBLISH &&
 			    nni_msg_get_pub_qos(msg) > 0) {
-				nni_msg_clone(msg);
-				nni_qos_db_set(is_sqlite, qos_db,
-				    pipe, tmp_id, msg);
-				tmp_id ++;
-				log_info("msg cached for preset session %u", pipe);
+				if(is_sqlite && s->conf->batch_resend){
+                    if(nni_qos_db_queue_original(qos_db,pipe,msg,nni_msg_get_pub_qos(msg),s->conf->sqlite.disk_cache_size)!=0)
+                        log_error("Durable preset queue write rejected");
+                } else {
+                    nni_msg_clone(msg);
+                    nni_qos_db_set(is_sqlite,qos_db,pipe,tmp_id,msg);
+                    tmp_id++;
+                }
+                log_info("msg cached for preset session %u", pipe);
 			}
 		}
 		// Pipe is gone.  Make this look like a good send to avoid
@@ -653,6 +656,7 @@ nano_pipe_start(void *arg)
 	nni_pipe  *npipe = p->pipe;
 
 	bool is_sqlite = s->conf->sqlite.enable;
+    bool recovered_delivery=false;
 
 	log_trace(" ########## nano_pipe_start ########## ");
 
@@ -769,6 +773,14 @@ auth_verify:
 		nni_msg_free(msg);
 		return NNG_ECONNSHUT;
 	}
+
+#ifdef NNG_SUPP_SQLITE
+    if(is_sqlite && p->conn_param->pro_ver==MQTT_PROTOCOL_VERSION_v5){
+        if(p->conn_param->clean_start==0)
+            recovered_delivery=nni_mqtt_qos_db_has_inflight(s->sqlite_db,clientid);
+        else nni_mqtt_qos_db_clean_client(s->sqlite_db,clientid);
+    }
+#endif
 	if (p->conn_param->clean_start == 0) {
 		old = nni_id_get(&s->cached_sessions, p->pipe->p_id);
 		if (old != NULL) {
@@ -851,7 +863,7 @@ end:
 		nni_sleep_aio(s->conf->qos_duration * 1500, &p->aio_timer);
 	}
 	nni_msg_set_cmd_type(msg, CMD_CONNACK);
-	if (p->event == false) {
+	if (p->event == false || recovered_delivery) {
 		// set session present in connack
 		nmq_connack_session(msg, true);
 	}
@@ -1052,6 +1064,8 @@ nano_pipe_send_cb(void *arg)
 		}
 
 	p->busy = false;
+	if (p->broker->conf->sqlite.enable && p->conn_param->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
+		(void)nano_pipe_drain_qos(p); }
 	nni_mtx_unlock(&p->lk);
 	return;
 }
@@ -1262,36 +1276,17 @@ nano_pipe_recv_cb(void *arg)
 		// rid marks packet ID of resend QoS msg
 		NNI_GET16(ptr, ackid);
 		p->rid = ackid == UINT16_MAX ? 1 : ackid + 1;
-		// resend QoS cache msg if in batch mode
-		if (s->conf->batch_resend && !p->busy) {
-			nmq_req req;
-			uint16_t       pid = p->rid;
-			req.packet_id  = pid;
-			req.msg = NULL;
-			size_t         sz = sizeof(nmq_req);
-			int rv_opt = nni_pipe_getopt(p->pipe, NMQ_OPT_MQTT_GET_QOS_RESEND,
-				&req, &sz, NNI_TYPE_OPAQUE);
-			if (rv_opt == 0 && req.msg != NULL) {
-				nni_msg *rmsg = req.msg;
-				uint16_t real_pid  = req.packet_id;
-				// Packet ID is lost if put it to lmq
-				// only resend when pipe is free
-				p->busy = true;
-				nano_msg_set_dup(rmsg);
-				p->rid = real_pid == 0xFFFF ? 1 : real_pid + 1;
-				nni_aio_set_prov_data(&p->aio_send,
-					(void *) (uintptr_t) real_pid);
-				nni_aio_set_msg(&p->aio_send, rmsg);
-				log_info("resending qos msg id %u to "
-							"pipe %u", pid, p->id);
-				nni_pipe_send(p->pipe, &p->aio_send);
-			}
-		}
-		nni_mtx_unlock(&p->lk);
-		goto drop;
-	case CMD_CONNECT:
+        if((s->conf->batch_resend || (s->conf->sqlite.enable && p->conn_param->pro_ver==MQTT_PROTOCOL_VERSION_v5)) && !p->busy)
+            (void)nano_pipe_drain_qos(p);
+        nni_mtx_unlock(&p->lk);
+        goto drop;
 	case CMD_PUBREC:
-	case CMD_PUBREL:
+        if(s->conf->sqlite.enable && p->conn_param->pro_ver==MQTT_PROTOCOL_VERSION_v5 && !p->busy)
+            (void)nano_pipe_drain_qos(p);
+        nni_mtx_unlock(&p->lk);
+        goto drop;
+    case CMD_CONNECT:
+    case CMD_PUBREL:
 		nni_mtx_unlock(&p->lk);
 		goto drop;
 	case CMD_PINGREQ:
