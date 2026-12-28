@@ -1326,6 +1326,12 @@ conf_bridge_connector_parse_ver2(conf_bridge_node *node, cJSON *jso_connector)
 	conf_tls *bridge_node_tls = &(node->tls);
 
 	conf_tls_parse_ver2_base(bridge_node_tls, jso_tls);
+	// The bridge client must actually consume explicit verification settings.
+	// The common TLS parser intentionally handles certificate files only.
+	if (jso_tls != NULL) {
+		hocon_read_bool(bridge_node_tls, verify_peer, jso_tls);
+		hocon_read_str(bridge_node_tls, sni, jso_tls);
+	}
 
 	cJSON    *jso_tcp         = hocon_get_obj("tcp", jso_connector);
 	conf_tcp *bridge_node_tcp = &(node->tcp);
