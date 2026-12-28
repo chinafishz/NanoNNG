@@ -82,6 +82,7 @@ struct mqtt_pipe_s {
 	nni_lmq         send_messages; // send messages queue
 	uint16_t        rid;           // index of resending packet id
 	bool            busy;
+	bool            recv_paused; // protected by mqtt_sock->mtx
 	uint8_t         pingcnt;
 	nni_msg        *pingmsg;
 #ifdef NNG_HAVE_MQTT_BROKER
@@ -657,6 +658,7 @@ mqtt_pipe_start(void *arg)
 	s->disconnect_code = NNG_MQTT_SUCCESS;
 	s->dis_prop        = NULL;
 	p->busy			   = false;
+	p->recv_paused = false;
 
 	if ((c = nni_list_first(&s->send_queue)) != NULL) {
 		nni_list_remove(&s->send_queue, c);
@@ -771,7 +773,9 @@ mqtt_timer_cb(void *arg)
 		return;
 	}
 
-	if (p->pingcnt >= s->timeout_backoff) {	// expose it
+	// While reads are deliberately paused, PINGRESP may be queued in the
+	// TCP stream. Do not mistake our own backpressure for peer silence.
+	if (!p->recv_paused && p->pingcnt >= s->timeout_backoff) {	// expose it
 		log_warn("MQTT Timeout and disconnect");
 		nni_mtx_unlock(&s->mtx);
 		s->disconnect_code = KEEP_ALIVE_TIMEOUT;
@@ -783,7 +787,9 @@ mqtt_timer_cb(void *arg)
 	s->timeleft -= s->retry;
 
 	if (s->timeleft <= 0) {
-		p->pingcnt ++;
+		if (!p->recv_paused) {
+			p->pingcnt++;
+		}
 		s->timeleft = s->keepalive;
 
 		if (!p->busy && !nni_aio_busy(&p->send_aio) && p->pingmsg) {
@@ -918,6 +924,27 @@ mqtt_send_cb(void *arg)
 	p->busy = false;
 	nni_mtx_unlock(&s->mtx);
 	return;
+}
+
+// Caller holds s->mtx. There is exactly one transport receive AIO.
+// A PUBREL may enqueue a completed QoS2 message; a receive slot must
+// exist before reading it. Stop reading full queues rather than ACK and drop.
+static void
+mqtt_recv_continue_locked(mqtt_pipe_t *p)
+{
+	if (nni_atomic_get_bool(&p->closed) ||
+	    nni_atomic_get_bool(&p->mqtt_sock->closed)) {
+		return;
+	}
+	if (nni_lmq_full(&p->recv_messages)) {
+		p->recv_paused = true;
+		return;
+	}
+	if (p->recv_paused) {
+		p->pingcnt = 0;
+	}
+	p->recv_paused = false;
+	nni_pipe_recv(p->pipe, &p->recv_aio);
 }
 
 static void
@@ -1060,9 +1087,6 @@ mqtt_recv_cb(void *arg)
 		return;
 	}
 #endif
-	// schedule another receive
-	nni_pipe_recv(p->pipe, &p->recv_aio);
-
 	// reset ping state
 	p->pingcnt = 0;
 	s->timeleft = s->keepalive;
@@ -1117,23 +1141,20 @@ mqtt_recv_cb(void *arg)
 			conn_param_clone(p->cparam);
 			if ((ctx = nni_list_first(&s->recv_queue)) == NULL) {
 				// No one waiting to receive yet, putting msg into lmq
-				if (mqtt_pipe_recv_msgq_putq(p, msg) != 0)
+				if (mqtt_pipe_recv_msgq_putq(p, msg) != 0) {
 					conn_param_free(p->cparam);
-				nni_mtx_unlock(&s->mtx);
-				log_warn("Warning: no ctx found! CONNACK lost! plz create more ctxs!");
-				return;
+					log_warn("CONNACK queue insertion failed");
+				}
+				goto recv_done;
 			}
 			nni_list_remove(&s->recv_queue, ctx);
 			user_aio  = ctx->raio;
 			ctx->raio = NULL;
 			nni_aio_set_msg(user_aio, msg);
-			nni_aio_finish(user_aio, 0, 0);
-			nni_mtx_unlock(&s->mtx);
-			return;
+			goto recv_done;
 		}
 #endif
-		nni_mtx_unlock(&s->mtx);
-		return;
+		goto recv_done;
 	case NNG_MQTT_PUBACK:
 		// we have received a PUBACK, successful delivery of a QoS 1
 		// FALLTHROUGH
@@ -1169,13 +1190,11 @@ mqtt_recv_cb(void *arg)
 	case NNG_MQTT_PINGRESP:
 		// free msg
 		nni_msg_free(msg);
-		nni_mtx_unlock(&s->mtx);
-		return;
+		goto recv_done;
 
 	case NNG_MQTT_PUBREC:
-		nni_mtx_unlock(&s->mtx);
 		nni_msg_free(msg);
-		return;
+		goto recv_done;
 
 	case NNG_MQTT_PUBREL:
 		packet_id  = nni_mqtt_msg_get_pubrel_packet_id(msg);
@@ -1196,17 +1215,14 @@ mqtt_recv_cb(void *arg)
 #endif
 				log_warn("ERROR: no ctx found! msg queue full! QoS2 msg lost!");
 			}
-			nni_mtx_unlock(&s->mtx);
-			return;
+			goto recv_done;
 		}
 
 		nni_list_remove(&s->recv_queue, ctx);
 		user_aio  = ctx->raio;
 		ctx->raio = NULL;
 		nni_aio_set_msg(user_aio, cached_msg);
-		nni_aio_finish(user_aio, 0, 0);
-		nni_mtx_unlock(&s->mtx);
-		return;
+		goto recv_done;
 
 	case NNG_MQTT_PUBLISH:
 		// we have received a PUBLISH
@@ -1227,16 +1243,13 @@ mqtt_recv_cb(void *arg)
 					log_warn("Warning: no ctx found!! PUB msg lost!");
 #endif
 				}
-				nni_mtx_unlock(&s->mtx);
-				return;
+				goto recv_done;
 			}
 			nni_list_remove(&s->recv_queue, ctx);
 			user_aio  = ctx->raio;
 			ctx->raio = NULL;
 			nni_aio_set_msg(user_aio, msg);
-			nni_aio_finish(user_aio, 0, 0);
-			nni_mtx_unlock(&s->mtx);
-			return;
+			goto recv_done;
 		} else {
 			packet_id = nni_mqtt_msg_get_publish_packet_id(msg);
 			if ((cached_msg = nni_id_get(
@@ -1285,6 +1298,8 @@ mqtt_recv_cb(void *arg)
 		nni_pipe_close(p->pipe);
 		return;
 	}
+recv_done:
+	mqtt_recv_continue_locked(p);
 	if (user_aio) {
 		nni_aio_finish(user_aio, 0, 0);
 	}
@@ -1546,6 +1561,9 @@ mqtt_ctx_recv(void *arg, nni_aio *aio)
 	}
 
 	if (nni_lmq_get(&p->recv_messages, &msg) == 0) {
+		if (p->recv_paused) {
+			mqtt_recv_continue_locked(p);
+		}
 		nni_aio_set_msg(aio, msg);
 		nni_mtx_unlock(&s->mtx);
 		// let user gets a quick reply
