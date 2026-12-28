@@ -38,6 +38,9 @@ typedef struct {
 
 extern int nni_qos_db_queue_wire(void *,uint32_t,nni_msg *,uint16_t,uint8_t,nni_iov *,int,uint64_t);
 extern int nni_qos_db_queue_original(void *,uint32_t,nni_msg *,uint8_t,uint64_t);
+#ifdef NNG_HAVE_MQTT_BROKER
+extern int nni_qos_db_queue_preset_pending(conf *,conn_param *,void *,uint32_t,nni_msg *);
+#endif
 extern int nni_qos_db_claim_wire(void *,uint32_t,bool,nmq_req *);
 extern int nni_qos_db_ack_wire(void *,uint32_t,uint16_t,uint8_t,uint8_t);
 extern void     nni_qos_db_set(bool is_sqlite, void *db, uint32_t pipe_id,

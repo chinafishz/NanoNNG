@@ -336,6 +336,55 @@ nni_qos_db_queue_original(void *db,uint32_t pipe_id,nni_msg *msg,uint8_t qos,uin
 #endif
 }
 
+// A preset route can match before a reconnected client has restored its
+// transport subscription list. Preserve the original only for this exact
+// configured, durable MQTT5 client; do not deliver until a real subscription.
+#ifdef NNG_HAVE_MQTT_BROKER
+int
+nni_qos_db_queue_preset_pending(conf *cfg, conn_param *cp, void *db, uint32_t pipe_id,
+    nni_msg *msg)
+{
+#if defined(NNG_SUPP_SQLITE)
+    if (cfg == NULL || cp == NULL || db == NULL ||
+        !cfg->sqlite.enable || !cfg->batch_resend || cp->pro_ver != 5 ||
+        cp->clean_start != 0 || cp->session_expiry_interval == 0)
+        return NNG_ENOENT;
+    uint16_t len = 0;
+    const char *topic = nni_msg_get_pub_topic(msg, &len);
+    uint8_t incoming = nni_msg_get_pub_qos(msg);
+    const char *client = (const char *) conn_param_get_clientid(cp);
+    size_t client_len = conn_param_get_clientid_len(cp);
+    if (topic == NULL || len == 0 || incoming == 0 || incoming > 2 ||
+        client == NULL || client_len == 0)
+        return NNG_ENOENT;
+    uint8_t qos = 0;
+    for (size_t i = 0; i < cfg->pre_sessions.count; ++i) {
+        conf_session_node *node = cfg->pre_sessions.nodes[i];
+        if (node == NULL || node->clientid == NULL ||
+            node->idhash != pipe_id || strlen(node->clientid) != client_len ||
+            memcmp(node->clientid, client, client_len) != 0)
+            continue;
+        for (size_t j = 0; j < node->sub_count; ++j) {
+            topics *rule = node->sub_list[j];
+            if (rule == NULL || rule->remote_topic == NULL ||
+                rule->qos == 0 || rule->qos > 2 ||
+                !topic_filtern(rule->remote_topic, topic, len))
+                continue;
+            uint8_t effective = rule->qos < incoming ? rule->qos : incoming;
+            if (effective > qos) qos = effective;
+        }
+    }
+    if (qos == 0) return NNG_ENOENT;
+    return nni_qos_db_queue_original(db, pipe_id,
+        msg, qos, cfg->sqlite.disk_cache_size);
+#else
+    NNI_ARG_UNUSED(cfg); NNI_ARG_UNUSED(cp); NNI_ARG_UNUSED(db); NNI_ARG_UNUSED(pipe_id);
+    NNI_ARG_UNUSED(msg);
+    return NNG_ENOENT;
+#endif
+}
+#endif
+
 int
 nni_qos_db_claim_wire(void *db,uint32_t pipe_id,bool subscribed,nmq_req *req)
 {

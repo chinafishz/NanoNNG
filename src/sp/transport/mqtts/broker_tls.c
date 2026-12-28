@@ -38,6 +38,7 @@ struct tlstran_pipe {
 	size_t          rcvmax; // duplicate with conf->max_packet_size
 	size_t          gotrxhead;
 	size_t          wantrxhead;
+	bool            subscription_packet_seen; // before first subscribe/unsubscribe
 	bool            busy; // indicator for qos ack & aio
 	uint8_t         txlen[NANO_MIN_PACKET_LEN];
 	uint8_t         rxlen[NNI_NANO_MAX_HEADER_SIZE];
@@ -855,6 +856,7 @@ tlstran_pipe_recv_cb(void *arg)
 	
         }
 	} else if (type == CMD_UNSUBSCRIBE) {
+		p->subscription_packet_seen = true;
 		// extract sub id
 		// Remove Subid RAP Topic stored
 		if (nmq_unsubinfo_decode(msg, p->npipe->subinfol,
@@ -864,6 +866,7 @@ tlstran_pipe_recv_cb(void *arg)
 			goto recv_error;
 		}
 	} else if (type == CMD_SUBSCRIBE) {
+		p->subscription_packet_seen = true;
 		// extract sub id
 		// Store Subid RAP Topic for sub
 		if (nmq_subinfo_decode(msg, p->npipe->subinfol,
@@ -1283,6 +1286,19 @@ tlstran_pipe_send_start_v5(tlstran_pipe *p, nni_msg *msg, nni_aio *aio)
 
 	uint16_t durable_claim=(uint16_t)(uintptr_t)nni_aio_get_prov_data(aio);
     bool encoded_claim=false;
+    // The routing tree includes configured preset sessions before a newly
+    // connected transport has processed SUBSCRIBE. Preserve that QoS message
+    // as an unencoded durable original instead of accepting a zero-byte send.
+    // Never do this after an explicit subscription or unsubscribe packet.
+    if (is_sqlite && !durable_claim && !p->subscription_packet_seen &&
+        p->npipe->subinfol != NULL && nni_list_empty(p->npipe->subinfol)) {
+        int preset=nni_qos_db_queue_preset_pending(p->conf,p->tcp_cparam,p->npipe->nano_qos_db,p->npipe->p_id,msg);
+        if (preset!=0 && preset!=NNG_ENOENT) {
+            log_error("Durable preset reconnect queue write failed");
+            nni_aio_begin(txaio); nni_aio_finish_error(txaio,NNG_ESTATE); return;
+        }
+    }
+
     NNI_LIST_FOREACH (p->npipe->subinfol, info) {
 		if (tinfo != NULL && info != tinfo) {
 			continue;
