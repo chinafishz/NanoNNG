@@ -431,7 +431,36 @@ nano_ctx_send(void *arg, nni_aio *aio)
 
 	// 2 locks here cause performance degradation
 	nni_mtx_lock(&p->lk);
-	nni_mtx_unlock(&s->lk);
+    // Keep the session-map lock through durable enqueue, so handoff cannot
+    // replace the pipe mapping between route selection and ownership commit.
+    if (is_sqlite && nni_msg_get_type(msg) == CMD_PUBLISH &&
+        nni_msg_get_pub_qos(msg) > 0 && p->conn_param != NULL &&
+        p->conn_param->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
+        size_t size = sizeof(msg);
+        int queued = nni_pipe_getopt(p->pipe, NMQ_OPT_MQTT_QUEUE_ROUTED,
+            &msg, &size, NNI_TYPE_OPAQUE);
+        if (queued != NNG_ENOENT && queued != NNG_ENOTSUP) {
+            nni_mtx_unlock(&s->lk);
+            if (queued == 0)
+                (void)nano_pipe_drain_qos(p);
+            else
+                log_error("Durable routed PUBLISH enqueue failed: %d", queued);
+            nni_msg_free(msg);
+            nni_mtx_unlock(&p->lk);
+            nni_aio_set_msg(aio, NULL);
+            return;
+        }
+    }
+    nni_mtx_unlock(&s->lk);
+    // Parked pipes have no live consumer. Only the durable queue above may
+    // accept publications, never an old rlmq that handoff will discard.
+    if (p->parked && is_sqlite && p->conn_param != NULL &&
+        p->conn_param->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
+        nni_msg_free(msg);
+        nni_mtx_unlock(&p->lk);
+        nni_aio_set_msg(aio, NULL);
+        return;
+    }
 	if (nni_msg_cmd_type(msg) == CMD_CONNACK)
 		p->connacked = true;
 	if (!p->busy && p->connacked == true) {
@@ -1063,6 +1092,12 @@ nano_pipe_send_cb(void *arg)
 	nni_mtx_lock(&p->lk);
 
 	nni_aio_set_prov_data(&p->aio_send, 0);
+    if (p->parked && p->broker->conf->sqlite.enable &&
+        p->conn_param->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
+        p->busy = false;
+        nni_mtx_unlock(&p->lk);
+        return;
+    }
 	if (p->connacked)
 		if (nni_lmq_get(&p->rlmq, &msg) == 0) {
 			nni_aio_set_msg(&p->aio_send, msg);

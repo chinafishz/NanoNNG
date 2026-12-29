@@ -39,6 +39,11 @@ typedef struct {
 extern int nni_qos_db_queue_wire(void *,uint32_t,nni_msg *,uint16_t,uint8_t,nni_iov *,int,uint64_t);
 extern int nni_qos_db_queue_original(void *,uint32_t,nni_msg *,uint8_t,uint64_t);
 #ifdef NNG_HAVE_MQTT_BROKER
+/* Internal transport operation: durably enqueue a routed PUBLISH, without
+ * borrowing the transport's send AIO or mutable wire buffers. */
+#define NMQ_OPT_MQTT_QUEUE_ROUTED "mqtt_queue_routed_publish"
+extern int nni_qos_db_queue_routed(conf *, conn_param *, nni_pipe *,
+    const char *, bool, nni_msg *);
 extern int nni_qos_db_queue_preset_pending(conf *,conn_param *,void *,uint32_t,nni_msg *);
 #endif
 extern int nni_qos_db_claim_wire(void *,uint32_t,bool,nmq_req *);

@@ -1760,6 +1760,16 @@ tlstran_pipe_getopt(
 	if (strcmp(name, NANO_PEER_CERT_AS_USERNAME) == 0) {
 		return (nni_copyout_int(p->peer_cert_as_username, buf, szp, t));
 	}
+    if (strcmp(name, NMQ_OPT_MQTT_QUEUE_ROUTED) == 0) {
+        if (buf == NULL || szp == NULL || *szp != sizeof(nni_msg *))
+            return NNG_EINVAL;
+        nni_msg *msg = *(nni_msg **)buf;
+        nni_mtx_lock(&p->mtx);
+        int queued = nni_qos_db_queue_routed(p->conf, p->tcp_cparam,
+            p->npipe, p->mount_point, p->subscription_packet_seen, msg);
+        nni_mtx_unlock(&p->mtx);
+        return queued;
+    }
 	if (strcmp(name, NMQ_OPT_MQTT_GET_QOS_RESEND) == 0) {
 		if (buf == NULL || szp == NULL || *szp < sizeof(nmq_req)) {
 			return NNG_EINVAL;
