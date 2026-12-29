@@ -89,6 +89,7 @@ struct nano_pipe {
 	bool          busy;
 	bool          event; // indicates if exposure disconnect event is valid
 	bool          connacked; // indicates if broker has replied CONNACK
+	bool          parked; // this protocol pipe has been cached; never drain it again
 	void         *tree;  // root node of db tree
 	void         *nano_qos_db; // 'sqlite' or 'nni_id_hash_map'
 	nni_aio       aio_send;
@@ -176,7 +177,13 @@ nano_nni_lmq_fini(nni_lmq *lmq)
 static bool
 nano_pipe_drain_qos(nano_pipe *p)
 {
-    if(p->busy || !p->connacked || nni_atomic_get_bool(&p->closed))return false;
+    // A cached pipe is an offline queue destination, not a live consumer.
+    // Claiming a row here calls the cached transport's append path, creating
+    // a second row for the same delivery and consuming receive credit.
+    // parked remains true even after a session handoff clears pipe->cache.
+    if (p->parked || nni_atomic_get_bool(&p->pipe->cache) ||
+        p->busy || !p->connacked || nni_atomic_get_bool(&p->closed))
+        return false;
     nmq_req req={.packet_id=p->rid,.msg=NULL,.preserve_header=false};
     size_t sz=sizeof(req);
     int rv=nni_pipe_getopt(p->pipe,NMQ_OPT_MQTT_GET_QOS_RESEND,&req,&sz,NNI_TYPE_OPAQUE);
@@ -633,6 +640,7 @@ nano_pipe_init(void *arg, nni_pipe *pipe, void *s)
 	p->ka_refresh  = 0;
 	p->event       = true;
 	p->connacked   = false;
+	p->parked     = false;
 	p->tree        = sock->db;
 	if (p->conn_param != NULL)
 		p->keepalive   = p->conn_param->keepalive_mqtt;
@@ -951,6 +959,8 @@ nano_pipe_close(void *arg)
 			nni_id_set(&s->cached_sessions, npipe->p_id, p);
 			// set event to false avoid of sending the disconnecting msg
 			p->event     = false;
+			// Both this transition and drain run under p->lk.
+			p->parked = true;
 			nni_atomic_set_bool(&npipe->cache, true);
 			// set clean start to 1, prevent caching session twice
 			p->conn_param->clean_start = 1;
